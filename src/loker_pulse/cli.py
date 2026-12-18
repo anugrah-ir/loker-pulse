@@ -10,7 +10,11 @@ from loguru import logger
 
 from loker_pulse.config import get_settings
 from loker_pulse.db import get_connection, init_db, init_schema
-from loker_pulse.extraction.extractor import MissingAPIKeyError, extract_pending_jobs
+from loker_pulse.extraction.extractor import (
+    FatalExtractionError,
+    MissingAPIKeyError,
+    extract_pending_jobs,
+)
 from loker_pulse.ingestion.scraper import scrape_indonesia_jobs
 from loker_pulse.processing.deduplicator import run_clean_pipeline
 from loker_pulse.seed import seed_demo_data
@@ -149,7 +153,7 @@ def extract_cmd(
                 batch_size=batch_size,
                 settings=settings,
             )
-        except MissingAPIKeyError as exc:
+        except (MissingAPIKeyError, FatalExtractionError) as exc:
             logger.error("{}", exc)
             typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1) from None
@@ -212,7 +216,7 @@ def run_all_cmd(
                 batch_size=batch_size,
                 settings=settings,
             )
-        except MissingAPIKeyError as exc:
+        except (MissingAPIKeyError, FatalExtractionError) as exc:
             logger.error("{}", exc)
             typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1) from None

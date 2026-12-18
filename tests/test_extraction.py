@@ -86,7 +86,7 @@ def test_extract_pending_jobs_is_idempotent_and_canonicalizes() -> None:
     from loker_pulse.extraction.schemas import JobExtraction
 
     class FakeExtractor:
-        model_name = "gemini-2.5-flash"
+        model_name = "gemini-3.5-flash-lite"
 
         def __init__(self) -> None:
             self.seen_titles: list[str] = []
@@ -220,7 +220,7 @@ def test_gemini_and_openai_clients_parse_structured_responses(
 
     class FakeGeminiModels:
         def generate_content(self, **kwargs: object) -> object:
-            assert kwargs["model"] == "gemini-2.5-flash"
+            assert kwargs["model"] == "gemini-3.5-flash-lite"
             return SimpleNamespace(parsed=None, text=sample_json)
 
     class FakeGenaiClient:
@@ -229,7 +229,7 @@ def test_gemini_and_openai_clients_parse_structured_responses(
             self.models = FakeGeminiModels()
 
     monkeypatch.setattr("loker_pulse.extraction.extractor.genai.Client", FakeGenaiClient)
-    gem = GeminiJobExtractor(api_key="gem-key", model_name="gemini-2.5-flash")
+    gem = GeminiJobExtractor(api_key="gem-key", model_name="gemini-3.5-flash-lite")
     res_gem = gem.extract(title="FS Dev", company="Acme", location="Jakarta", description="TS")
     assert res_gem.role_category == "Full Stack"
     assert res_gem.programming_languages == ["TypeScript"]
@@ -249,4 +249,51 @@ def test_gemini_and_openai_clients_parse_structured_responses(
     )
     res_oa = oa.extract(title="FS Dev", company="Acme", location="Jakarta", description="TS")
     assert res_oa.work_mode == "Hybrid"
+
+
+def test_fatal_api_error_aborts_batch_immediately() -> None:
+    """Fatal 404/401/403 API errors should abort immediately instead of retrying every row."""
+    from google.genai import errors as genai_errors
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import FatalExtractionError, extract_pending_jobs
+
+    class NotFoundExtractor:
+        model_name = "gemini-2.5-flash"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract(self, **kwargs: object):
+            self.calls += 1
+            raise genai_errors.ClientError(
+                404,
+                {"error": {"code": 404, "message": "Model not found"}},
+                None,
+            )
+
+    rows = [
+        {
+            "job_uid": f"job-{i}",
+            "source": "indeed",
+            "url": f"https://example.com/{i}",
+            "title": "Engineer",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go and PostgreSQL",
+            "is_duplicate": False,
+        }
+        for i in range(5)
+    ]
+
+    extractor = NotFoundExtractor()
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, rows)
+        with pytest.raises(FatalExtractionError, match="404"):
+            extract_pending_jobs(conn, limit=5, batch_size=2, extractor_client=extractor)
+    assert extractor.calls == 1
 

@@ -104,7 +104,7 @@ cp .env.example .env
 ```env
 LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_api_key_here
-LLM_MODEL=gemini-2.5-flash
+LLM_MODEL=gemini-3.5-flash-lite
 DB_PATH=data/loker_pulse.duckdb
 ```
 

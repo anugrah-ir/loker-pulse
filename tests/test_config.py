@@ -26,7 +26,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings(_env_file=None)
     assert settings.llm_provider == "gemini"
     assert settings.gemini_api_key == ""
-    assert settings.llm_model == "gemini-2.5-flash"
+    assert settings.llm_model == "gemini-3.5-flash-lite"
     assert settings.db_path == Path("data/loker_pulse.duckdb")
     assert settings.usd_to_idr_rate == 16200.0
     assert settings.scrape_delay_min_sec == 2.0

@@ -18,7 +18,7 @@ class Settings(BaseSettings):
 
     llm_provider: Literal["gemini", "openai"] = "gemini"
     gemini_api_key: str = ""
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
 
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"

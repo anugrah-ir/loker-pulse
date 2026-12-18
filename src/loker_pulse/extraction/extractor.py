@@ -20,10 +20,15 @@ from loker_pulse.extraction.schemas import JobExtraction
 from loker_pulse.processing.canonicalizer import canonicalize_extraction_fields
 
 _TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_FATAL_HTTP_CODES = frozenset({400, 401, 403, 404})
 
 
 class MissingAPIKeyError(RuntimeError):
     """Raised when the configured LLM provider lacks a required API key."""
+
+
+class FatalExtractionError(RuntimeError):
+    """Raised on non-retryable configuration/model/auth errors from the LLM API."""
 
 
 class LLMExtractorClient(Protocol):
@@ -52,6 +57,14 @@ def _is_transient_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_fatal_api_error(exc: BaseException) -> bool:
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return exc.response.status_code in _FATAL_HTTP_CODES
+    if isinstance(exc, genai_errors.APIError):
+        return getattr(exc, "code", None) in _FATAL_HTTP_CODES
+    return False
+
+
 def _build_retrying(max_attempts: int = 4) -> Retrying:
     return Retrying(
         stop=stop_after_attempt(max_attempts),
@@ -64,7 +77,7 @@ def _build_retrying(max_attempts: int = 4) -> Retrying:
 class GeminiJobExtractor:
     """Structured extraction client backed by Google Gemini (`google-genai`)."""
 
-    def __init__(self, api_key: str, model_name: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model_name: str = "gemini-3.5-flash-lite") -> None:
         self.model_name = model_name
         self._client = genai.Client(api_key=api_key)
 
@@ -262,6 +275,8 @@ def extract_pending_jobs(
                 )
                 summary["extracted"] += 1
             except Exception as exc:
+                if _is_fatal_api_error(exc):
+                    raise FatalExtractionError(str(exc)) from exc
                 summary["failed"] += 1
                 logger.error("Failed to extract job_uid={}: {}", job_uid, exc)
 
