@@ -1,0 +1,212 @@
+"""Tests for DuckDB analytical queries and filter behavior."""
+
+from datetime import date
+
+import pytest
+
+
+@pytest.fixture
+def populated_analytics_conn():
+    """Create an in-memory DuckDB populated with clean and extracted jobs."""
+    from loker_pulse.db import (
+        get_connection,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+    )
+
+    clean_rows = [
+        {
+            "job_uid": "j1",
+            "source": "linkedin",
+            "url": "https://example.com/j1",
+            "title": "Senior Backend Engineer (Go)",
+            "company_normalized": "fintech nusantara",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": 20_000_000,
+            "salary_max_idr_mo": 30_000_000,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go PostgreSQL Kubernetes microservices.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "j2",
+            "source": "indeed",
+            "url": "https://example.com/j2",
+            "title": "Backend Developer",
+            "company_normalized": "cloud jaya",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": 12_000_000,
+            "salary_max_idr_mo": 18_000_000,
+            "posted_at": date(2026, 12, 11),
+            "description_clean": "Go PostgreSQL Docker REST API.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "j3",
+            "source": "seek",
+            "url": "https://example.com/j3",
+            "title": "Full Stack Engineer",
+            "company_normalized": "commerce id",
+            "city_normalized": "Bandung",
+            "salary_min_idr_mo": 10_000_000,
+            "salary_max_idr_mo": 14_000_000,
+            "posted_at": date(2026, 12, 12),
+            "description_clean": "TypeScript React Node.js PostgreSQL.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "j4",
+            "source": "linkedin",
+            "url": "https://example.com/j4",
+            "title": "Frontend Engineer",
+            "company_normalized": "startup bali",
+            "city_normalized": "Remote",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 13),
+            "description_clean": "TypeScript React Next.js Tailwind CSS.",
+            "is_duplicate": False,
+        },
+    ]
+
+    extracted_rows = [
+        {
+            "job_uid": "j1",
+            "role_category": "Backend",
+            "seniority": "Senior",
+            "min_years_exp": 5,
+            "work_mode": "Hybrid",
+            "programming_languages": ["Go", "SQL"],
+            "frameworks_libraries": ["Gin"],
+            "databases": ["PostgreSQL", "Redis"],
+            "cloud_devops_tools": ["Kubernetes", "Docker"],
+            "architecture_concepts": ["Microservices"],
+            "ai_dev_tools": ["GitHub Copilot"],
+            "soft_skills": ["Communication", "Leadership"],
+            "ats_keywords": ["Go", "PostgreSQL", "Kubernetes", "Microservices"],
+            "english_proficiency": "Required",
+            "degree_required": True,
+            "llm_model": "gemini-2.5-flash",
+        },
+        {
+            "job_uid": "j2",
+            "role_category": "Backend",
+            "seniority": "Mid",
+            "min_years_exp": 2,
+            "work_mode": "Onsite",
+            "programming_languages": ["Go"],
+            "frameworks_libraries": ["Echo"],
+            "databases": ["PostgreSQL"],
+            "cloud_devops_tools": ["Docker"],
+            "architecture_concepts": ["REST API"],
+            "ai_dev_tools": [],
+            "soft_skills": ["Teamwork"],
+            "ats_keywords": ["Go", "PostgreSQL", "Docker"],
+            "english_proficiency": "Plus",
+            "degree_required": True,
+            "llm_model": "gemini-2.5-flash",
+        },
+        {
+            "job_uid": "j3",
+            "role_category": "Full Stack",
+            "seniority": "Mid",
+            "min_years_exp": 3,
+            "work_mode": "Hybrid",
+            "programming_languages": ["TypeScript", "JavaScript"],
+            "frameworks_libraries": ["React", "Node.js"],
+            "databases": ["PostgreSQL"],
+            "cloud_devops_tools": ["AWS"],
+            "architecture_concepts": ["REST API"],
+            "ai_dev_tools": ["Cursor"],
+            "soft_skills": ["Communication", "Problem Solving"],
+            "ats_keywords": ["TypeScript", "React", "Node.js", "PostgreSQL"],
+            "english_proficiency": "Not Mentioned",
+            "degree_required": False,
+            "llm_model": "gemini-2.5-flash",
+        },
+        {
+            "job_uid": "j4",
+            "role_category": "Frontend",
+            "seniority": "Junior",
+            "min_years_exp": 1,
+            "work_mode": "Remote",
+            "programming_languages": ["TypeScript"],
+            "frameworks_libraries": ["React", "Next.js", "Tailwind CSS"],
+            "databases": [],
+            "cloud_devops_tools": [],
+            "architecture_concepts": [],
+            "ai_dev_tools": ["GitHub Copilot"],
+            "soft_skills": ["Teamwork"],
+            "ats_keywords": ["TypeScript", "React", "Next.js"],
+            "english_proficiency": "Required",
+            "degree_required": False,
+            "llm_model": "gemini-2.5-flash",
+        },
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, clean_rows)
+        upsert_extracted_jobs(conn, extracted_rows)
+        yield conn
+
+
+def test_summary_kpis_and_filters(populated_analytics_conn) -> None:
+    """Summary KPIs should aggregate counts, median salary, and remote/hybrid share."""
+    from loker_pulse.analytics.queries import MarketFilters, get_summary_kpis
+
+    kpis = get_summary_kpis(populated_analytics_conn)
+    assert kpis["total_jobs"] == 4
+    assert kpis["jobs_with_salary"] == 3
+    # Midpoints: j1=25M, j2=15M, j3=12M => median = 15M
+    assert kpis["median_salary_idr"] == 15_000_000
+    # Hybrid (j1, j3) + Remote (j4) = 3 / 4 = 75.0%
+    assert kpis["remote_hybrid_pct"] == pytest.approx(75.0)
+
+    filtered = get_summary_kpis(
+        populated_analytics_conn,
+        filters=MarketFilters(role_categories=["Backend"]),
+    )
+    assert filtered["total_jobs"] == 2
+    assert filtered["jobs_with_salary"] == 2
+    # Midpoints: j1=25M, j2=15M => median = 20M
+    assert filtered["median_salary_idr"] == 20_000_000
+    assert filtered["remote_hybrid_pct"] == pytest.approx(50.0)
+
+
+def test_top_skills_and_cooccurrence_matrix(populated_analytics_conn) -> None:
+    """Top skills and co-occurrence matrix should accurately reflect UNNEST counts."""
+    from loker_pulse.analytics.queries import get_skill_cooccurrence, get_top_skills
+
+    langs = get_top_skills(populated_analytics_conn, "programming_languages", limit=10)
+    counts = dict(zip(langs["skill"], langs["job_count"], strict=True))
+    assert counts["Go"] == 2
+    assert counts["TypeScript"] == 2
+
+    matrix = get_skill_cooccurrence(populated_analytics_conn, top_n=10)
+    # Go appears with PostgreSQL in j1 and j2 (count=2)
+    assert matrix.loc["Go", "PostgreSQL"] == 2
+    assert matrix.loc["TypeScript", "React"] == 2
+    assert matrix.loc["Go", "Go"] == 2
+
+
+def test_salary_benchmarks_and_search(populated_analytics_conn) -> None:
+    """Salary benchmarks should compute P25/Median/P75 and reject invalid columns."""
+    from loker_pulse.analytics.queries import (
+        get_salary_benchmarks,
+        get_top_skills,
+        search_job_listings,
+    )
+
+    bench = get_salary_benchmarks(populated_analytics_conn, group_by="role_category")
+    backend_row = bench[bench["group_name"] == "Backend"].iloc[0]
+    assert backend_row["sample_count"] == 2
+    assert backend_row["median_idr"] == pytest.approx(20_000_000)
+
+    results = search_job_listings(populated_analytics_conn, search_text="Kubernetes")
+    assert len(results) == 1
+    assert results.iloc[0]["title"] == "Senior Backend Engineer (Go)"
+
+    with pytest.raises(ValueError):
+        get_top_skills(populated_analytics_conn, "invalid_col; DROP TABLE raw_jobs")
