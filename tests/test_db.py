@@ -1,0 +1,184 @@
+"""Tests for DuckDB schema initialization and idempotent upsert helpers."""
+
+from datetime import date
+from pathlib import Path
+
+import duckdb
+
+
+def test_init_db_creates_expected_tables_and_is_idempotent() -> None:
+    """Calling init_db multiple times on :memory: should create all three tables cleanly."""
+    from loker_pulse.db import get_connection, init_db
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        init_db(conn)
+
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+            ).fetchall()
+        }
+        assert {"raw_jobs", "clean_jobs", "extracted_jobs"}.issubset(tables)
+
+        extracted_cols = {
+            row[0]
+            for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'extracted_jobs'"
+            ).fetchall()
+        }
+        assert {
+            "job_uid",
+            "role_category",
+            "seniority",
+            "min_years_exp",
+            "work_mode",
+            "programming_languages",
+            "frameworks_libraries",
+            "databases",
+            "cloud_devops_tools",
+            "architecture_concepts",
+            "ai_dev_tools",
+            "soft_skills",
+            "ats_keywords",
+            "english_proficiency",
+            "degree_required",
+            "llm_model",
+            "extracted_at",
+        }.issubset(extracted_cols)
+
+
+def test_init_db_creates_parent_directory_for_file_path(tmp_path: Path) -> None:
+    """Initializing a file-backed DB should create missing parent directories."""
+    from loker_pulse.db import init_db
+
+    db_file = tmp_path / "nested" / "dir" / "loker.duckdb"
+    init_db(db_file)
+    assert db_file.exists()
+
+
+def test_upsert_raw_jobs_is_idempotent() -> None:
+    """Re-inserting raw jobs with identical job_uid should skip duplicates without error."""
+    from loker_pulse.db import compute_job_uid, get_connection, init_db, upsert_raw_jobs
+
+    uid1 = compute_job_uid("linkedin", "12345", "https://linkedin.com/jobs/view/12345")
+    uid2 = compute_job_uid("indeed", "abcde", "https://id.indeed.com/viewjob?jk=abcde")
+    assert uid1 == compute_job_uid("linkedin", "12345", "https://linkedin.com/jobs/view/other")
+    assert uid1 != uid2
+
+    records = [
+        {
+            "job_uid": uid1,
+            "source": "linkedin",
+            "source_job_id": "12345",
+            "search_term": "Backend Developer",
+            "url": "https://linkedin.com/jobs/view/12345",
+            "title": "Backend Engineer",
+            "company": "PT Teknologi Nusantara",
+            "location": "Jakarta, Indonesia",
+            "salary_raw": "Rp 15.000.000 - Rp 20.000.000",
+            "min_amount": 15000000.0,
+            "max_amount": 20000000.0,
+            "currency": "IDR",
+            "interval": "monthly",
+            "posted_at": date(2026, 12, 1),
+            "description_raw": "Looking for Go and PostgreSQL engineer.",
+        },
+        {
+            "job_uid": uid2,
+            "source": "indeed",
+            "source_job_id": "abcde",
+            "search_term": "Software Engineer",
+            "url": "https://id.indeed.com/viewjob?jk=abcde",
+            "title": "Software Engineer",
+            "company": "PT Karya Digital",
+            "location": "Bandung",
+            "salary_raw": None,
+            "min_amount": None,
+            "max_amount": None,
+            "currency": None,
+            "interval": None,
+            "posted_at": date(2026, 12, 2),
+            "description_raw": "Python and FastAPI experience required.",
+        },
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        inserted, skipped = upsert_raw_jobs(conn, records)
+        assert (inserted, skipped) == (2, 0)
+
+        inserted2, skipped2 = upsert_raw_jobs(conn, records)
+        assert (inserted2, skipped2) == (0, 2)
+
+        count = conn.execute("SELECT COUNT(*) FROM raw_jobs").fetchone()[0]
+        assert count == 2
+
+
+def test_upsert_clean_and_extracted_jobs_idempotent() -> None:
+    """Upserting clean_jobs and extracted_jobs twice should update cleanly without duplicates."""
+    from loker_pulse.db import (
+        get_connection,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+    )
+
+    clean_record = {
+        "job_uid": "uid-1",
+        "source": "linkedin",
+        "url": "https://example.com/1",
+        "title": "Senior Backend Engineer",
+        "company_normalized": "teknologi nusantara",
+        "city_normalized": "Jakarta",
+        "salary_min_idr_mo": 20_000_000,
+        "salary_max_idr_mo": 30_000_000,
+        "posted_at": date(2026, 12, 10),
+        "description_clean": "Build microservices in Go and PostgreSQL.",
+        "is_duplicate": False,
+    }
+
+    extracted_record = {
+        "job_uid": "uid-1",
+        "role_category": "Backend",
+        "seniority": "Senior",
+        "min_years_exp": 4,
+        "work_mode": "Hybrid",
+        "programming_languages": ["Go", "SQL"],
+        "frameworks_libraries": ["Gin"],
+        "databases": ["PostgreSQL", "Redis"],
+        "cloud_devops_tools": ["Docker", "Kubernetes"],
+        "architecture_concepts": ["Microservices"],
+        "ai_dev_tools": ["GitHub Copilot"],
+        "soft_skills": ["Communication", "Teamwork"],
+        "ats_keywords": ["Go", "PostgreSQL", "Microservices", "Kubernetes"],
+        "english_proficiency": "Plus",
+        "degree_required": True,
+        "llm_model": "gemini-2.5-flash",
+    }
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        assert upsert_clean_jobs(conn, [clean_record]) == 1
+        updated_clean = dict(clean_record, salary_max_idr_mo=32_000_000)
+        assert upsert_clean_jobs(conn, [updated_clean]) == 1
+
+        row = conn.execute(
+            "SELECT salary_max_idr_mo FROM clean_jobs WHERE job_uid = 'uid-1'"
+        ).fetchone()
+        assert row == (32_000_000,)
+        assert conn.execute("SELECT COUNT(*) FROM clean_jobs").fetchone()[0] == 1
+
+        assert upsert_extracted_jobs(conn, [extracted_record]) == 1
+        updated_extracted = dict(extracted_record, seniority="Lead/Staff")
+        assert upsert_extracted_jobs(conn, [updated_extracted]) == 1
+
+        ext_row = conn.execute(
+            "SELECT seniority, programming_languages FROM extracted_jobs WHERE job_uid = 'uid-1'"
+        ).fetchone()
+        assert ext_row[0] == "Lead/Staff"
+        assert ext_row[1] == ["Go", "SQL"]
+        assert conn.execute("SELECT COUNT(*) FROM extracted_jobs").fetchone()[0] == 1
+        assert isinstance(conn, duckdb.DuckDBPyConnection)
