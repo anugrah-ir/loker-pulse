@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     usd_to_idr_rate: float = Field(default=16200.0, gt=0)
     scrape_delay_min_sec: float = Field(default=2.0, ge=0)
     scrape_delay_max_sec: float = Field(default=5.0, ge=0)
+    llm_request_delay_sec: float = Field(default=4.0, ge=0)
 
     @field_validator("llm_provider", mode="before")
     @classmethod

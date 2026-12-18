@@ -18,6 +18,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "USD_TO_IDR_RATE",
         "SCRAPE_DELAY_MIN_SEC",
         "SCRAPE_DELAY_MAX_SEC",
+        "LLM_REQUEST_DELAY_SEC",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -31,6 +32,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.usd_to_idr_rate == 16200.0
     assert settings.scrape_delay_min_sec == 2.0
     assert settings.scrape_delay_max_sec == 5.0
+    assert settings.llm_request_delay_sec == 4.0
 
 
 def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -44,6 +46,7 @@ def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setenv("USD_TO_IDR_RATE", "16500")
     monkeypatch.setenv("SCRAPE_DELAY_MIN_SEC", "1.5")
     monkeypatch.setenv("SCRAPE_DELAY_MAX_SEC", "3.5")
+    monkeypatch.setenv("LLM_REQUEST_DELAY_SEC", "0.5")
 
     from loker_pulse.config import get_settings
 
@@ -56,6 +59,7 @@ def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     assert settings.usd_to_idr_rate == 16500.0
     assert settings.scrape_delay_min_sec == 1.5
     assert settings.scrape_delay_max_sec == 3.5
+    assert settings.llm_request_delay_sec == 0.5
 
 
 def test_settings_rejects_invalid_delay_range() -> None:

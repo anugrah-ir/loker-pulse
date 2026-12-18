@@ -297,3 +297,121 @@ def test_fatal_api_error_aborts_batch_immediately() -> None:
             extract_pending_jobs(conn, limit=5, batch_size=2, extractor_client=extractor)
     assert extractor.calls == 1
 
+
+def test_extract_retry_delay_seconds_parses_gemini_and_http_headers() -> None:
+    """Retry delay extractor should parse Gemini RetryInfo/message and HTTP Retry-After."""
+    from types import SimpleNamespace
+
+    import requests
+    from google.genai import errors as genai_errors
+
+    from loker_pulse.extraction.extractor import _extract_retry_delay_seconds
+
+    exc_msg = genai_errors.ClientError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded. Please retry in 56.5s.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "56s",
+                    }
+                ],
+            }
+        },
+        None,
+    )
+    delay_msg = _extract_retry_delay_seconds(exc_msg)
+    assert delay_msg is not None
+    assert 56.0 <= delay_msg <= 60.0
+
+    resp = SimpleNamespace(status_code=429, headers={"Retry-After": "12"})
+    http_exc = requests.HTTPError("429 Too Many Requests", response=resp)  # type: ignore[arg-type]
+    assert _extract_retry_delay_seconds(http_exc) == pytest.approx(13.0)
+
+
+def test_gemini_extractor_honors_retry_delay_and_batch_pacing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GeminiJobExtractor should sleep >= retryDelay on 429 and batch runner should pace calls."""
+    from types import SimpleNamespace
+
+    from google.genai import errors as genai_errors
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import GeminiJobExtractor, extract_pending_jobs
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("loker_pulse.extraction.extractor.time.sleep", sleeps.append)
+
+    sample_json = JobExtraction(
+        role_category="Backend",
+        seniority="Mid",
+        min_years_exp=2,
+        work_mode="Hybrid",
+        programming_languages=["Go"],
+        english_proficiency="Plus",
+    ).model_dump_json()
+
+    attempts = {"count": 0}
+
+    class FlakyGeminiModels:
+        def generate_content(self, **kwargs: object) -> object:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise genai_errors.ClientError(
+                    429,
+                    {
+                        "error": {
+                            "code": 429,
+                            "message": "Quota exceeded. Please retry in 12s.",
+                            "details": [{"retryDelay": "12s"}],
+                        }
+                    },
+                    None,
+                )
+            return SimpleNamespace(parsed=None, text=sample_json)
+
+    class FakeGenaiClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = FlakyGeminiModels()
+
+    monkeypatch.setattr("loker_pulse.extraction.extractor.genai.Client", FakeGenaiClient)
+    client = GeminiJobExtractor(api_key="gem-key")
+
+    clean_rows = [
+        {
+            "job_uid": f"pace-{i}",
+            "source": "indeed",
+            "url": f"https://example.com/{i}",
+            "title": "Backend Engineer",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go and PostgreSQL.",
+            "is_duplicate": False,
+        }
+        for i in range(3)
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, clean_rows)
+        summary = extract_pending_jobs(
+            conn,
+            limit=3,
+            batch_size=3,
+            extractor_client=client,
+            request_delay_sec=4.0,
+        )
+
+    assert summary == {"pending": 3, "extracted": 3, "failed": 0}
+    # Expect one >=12s retry wait from 429 plus two 4.0s inter-request pacing sleeps
+    assert any(delay >= 12.0 for delay in sleeps)
+    assert sleeps.count(4.0) == 2
+

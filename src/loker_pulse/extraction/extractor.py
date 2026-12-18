@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import Any, Protocol
 
 import duckdb
@@ -11,7 +13,13 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from loguru import logger
-from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+from tenacity import (
+    RetryCallState,
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from loker_pulse.config import Settings, get_settings
 from loker_pulse.db import upsert_extracted_jobs
@@ -21,6 +29,9 @@ from loker_pulse.processing.canonicalizer import canonicalize_extraction_fields
 
 _TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _FATAL_HTTP_CODES = frozenset({400, 401, 403, 404})
+_MAX_RETRY_DELAY_SEC = 120.0
+_RETRY_IN_RE = re.compile(r"retry in (\d+(?:\.\d+)?)s", re.IGNORECASE)
+_RETRY_DELAY_FIELD_RE = re.compile(r"['\"]retryDelay['\"]:\s*['\"](\d+(?:\.\d+)?)s['\"]")
 
 
 class MissingAPIKeyError(RuntimeError):
@@ -65,11 +76,78 @@ def _is_fatal_api_error(exc: BaseException) -> bool:
     return False
 
 
-def _build_retrying(max_attempts: int = 4) -> Retrying:
+def _parse_seconds_token(raw: object) -> float | None:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip().rstrip("sS")
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
+def _find_retry_delay_in_obj(obj: object) -> float | None:
+    if isinstance(obj, dict):
+        if "retryDelay" in obj:
+            parsed = _parse_seconds_token(obj["retryDelay"])
+            if parsed is not None:
+                return parsed
+        for val in obj.values():
+            found = _find_retry_delay_in_obj(val)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_retry_delay_in_obj(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_retry_delay_seconds(exc: BaseException) -> float | None:
+    """Extract server-suggested retry delay (plus a 1s buffer) from 429/HTTP errors."""
+    delay: float | None = None
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        retry_after = exc.response.headers.get("Retry-After")
+        delay = _parse_seconds_token(retry_after)
+
+    if delay is None and isinstance(exc, genai_errors.APIError):
+        details = getattr(exc, "details", None)
+        delay = _find_retry_delay_in_obj(details)
+
+    if delay is None:
+        text = str(exc)
+        match = _RETRY_IN_RE.search(text) or _RETRY_DELAY_FIELD_RE.search(text)
+        if match:
+            delay = _parse_seconds_token(match.group(1))
+
+    if delay is None or delay < 0:
+        return None
+    return min(delay + 1.0, _MAX_RETRY_DELAY_SEC)
+
+
+def _retry_wait_seconds(retry_state: RetryCallState) -> float:
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    if exc is not None:
+        server_delay = _extract_retry_delay_seconds(exc)
+        if server_delay is not None:
+            logger.warning(
+                "LLM API rate limited; waiting {:.1f}s before retry (attempt {})",
+                server_delay,
+                retry_state.attempt_number,
+            )
+            return server_delay
+    return wait_exponential(multiplier=2, min=2, max=30)(retry_state)
+
+
+def _build_retrying(max_attempts: int = 5) -> Retrying:
     return Retrying(
         stop=stop_after_attempt(max_attempts),
-        wait=wait_exponential(multiplier=1, min=1, max=16),
+        wait=_retry_wait_seconds,
         retry=retry_if_exception(_is_transient_error),
+        sleep=time.sleep,
         reraise=True,
     )
 
@@ -229,10 +307,18 @@ def extract_pending_jobs(
     batch_size: int = 10,
     extractor_client: LLMExtractorClient | None = None,
     settings: Settings | None = None,
+    request_delay_sec: float | None = None,
 ) -> dict[str, int]:
     """Extract structured attributes for clean jobs not yet in ``extracted_jobs``."""
-    client = build_extractor_client(settings) if extractor_client is None else extractor_client
+    cfg = get_settings() if settings is None else settings
+    client = build_extractor_client(cfg) if extractor_client is None else extractor_client
     eff_batch_size = max(1, batch_size)
+    if request_delay_sec is not None:
+        eff_delay = max(0.0, request_delay_sec)
+    elif extractor_client is None:
+        eff_delay = cfg.llm_request_delay_sec
+    else:
+        eff_delay = 0.0
 
     sql = """
         SELECT
@@ -259,10 +345,14 @@ def extract_pending_jobs(
         logger.info("No pending clean_jobs rows found for extraction.")
         return summary
 
-    for start in range(0, len(pending_rows), eff_batch_size):
+    total_pending = len(pending_rows)
+    processed_so_far = 0
+
+    for start in range(0, total_pending, eff_batch_size):
         batch = pending_rows[start : start + eff_batch_size]
         records_to_upsert: list[dict[str, Any]] = []
         for job_uid, title, company, city, description in batch:
+            processed_so_far += 1
             try:
                 extracted = client.extract(
                     title=title or "",
@@ -279,6 +369,8 @@ def extract_pending_jobs(
                     raise FatalExtractionError(str(exc)) from exc
                 summary["failed"] += 1
                 logger.error("Failed to extract job_uid={}: {}", job_uid, exc)
+            if eff_delay > 0 and processed_so_far < total_pending:
+                time.sleep(eff_delay)
 
         if records_to_upsert:
             upsert_extracted_jobs(conn, records_to_upsert)
