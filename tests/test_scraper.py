@@ -139,3 +139,41 @@ def test_scrape_indonesia_jobs_upserts_and_continues_after_error(
         assert calls[1]["hours_old"] == 72
         assert calls[1]["linkedin_fetch_description"] is True
         assert conn.execute("SELECT COUNT(*) FROM raw_jobs").fetchone()[0] == 1
+
+
+def test_scrape_indonesia_jobs_supports_progress_and_cancellation() -> None:
+    """Scraper should report query progress and stop cleanly when stop_event is set."""
+    import threading
+
+    from loker_pulse.db import get_connection, init_db
+    from loker_pulse.ingestion.scraper import scrape_indonesia_jobs
+
+    progress_events: list[tuple[int, int, str]] = []
+    stop_event = threading.Event()
+    calls: list[str] = []
+
+    def fake_scrape_jobs(**kwargs: object) -> pd.DataFrame:
+        term = str(kwargs["search_term"])
+        calls.append(term)
+        stop_event.set()
+        return pd.DataFrame()
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        summary = scrape_indonesia_jobs(
+            conn=conn,
+            queries=["Backend Developer", "Frontend Developer"],
+            sites=["indeed"],
+            min_delay_sec=5.0,
+            max_delay_sec=5.0,
+            scrape_fn=fake_scrape_jobs,
+            max_retries=1,
+            progress_callback=lambda done, total, msg: progress_events.append((done, total, msg)),
+            stop_event=stop_event,
+        )
+
+    assert calls == ["Backend Developer"]
+    assert summary["queries_run"] == 1
+    assert progress_events[0][0] == 0
+    assert progress_events[-1][0] == 1
+    assert all(total == 2 for _, total, _ in progress_events)

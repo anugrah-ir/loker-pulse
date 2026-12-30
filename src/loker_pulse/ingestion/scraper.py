@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
@@ -181,6 +182,14 @@ def _invoke_scrape_with_retry(
     raise RuntimeError("Unreachable retry termination")
 
 
+def _sleep_with_stop(delay: float, stop_event: threading.Event | None) -> bool:
+    """Sleep for ``delay`` seconds; return True if interrupted by ``stop_event``."""
+    if stop_event is not None:
+        return stop_event.wait(delay)
+    time.sleep(delay)
+    return False
+
+
 def scrape_indonesia_jobs(
     conn: duckdb.DuckDBPyConnection,
     queries: Sequence[str] | None = None,
@@ -191,6 +200,8 @@ def scrape_indonesia_jobs(
     max_delay_sec: float | None = None,
     scrape_fn: Callable[..., pd.DataFrame] | None = None,
     max_retries: int = 3,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, int]:
     """Scrape Indonesian SWE job postings across configured boards and upsert to DuckDB."""
     settings = get_settings()
@@ -208,7 +219,19 @@ def scrape_indonesia_jobs(
         "skipped": 0,
     }
 
+    total_queries = len(query_list)
     for idx, query in enumerate(query_list):
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Scrape cancelled after {} of {} queries.", idx, total_queries)
+            break
+
+        if progress_callback is not None:
+            progress_callback(
+                idx,
+                total_queries,
+                f"Scraping '{query}' across {', '.join(site_list)}",
+            )
+
         summary["queries_run"] += 1
         logger.info("Scraping query='{}' across sites={}", query, site_list)
 
@@ -231,6 +254,8 @@ def scrape_indonesia_jobs(
             if len(site_list) > 1:
                 any_succeeded = False
                 for single_site in site_list:
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     try:
                         site_df = _invoke_scrape_with_retry(
                             callable_scrape,
@@ -269,8 +294,13 @@ def scrape_indonesia_jobs(
                 skipped,
             )
 
-        if idx < len(query_list) - 1 and eff_max_delay > 0:
+        if progress_callback is not None:
+            progress_callback(idx + 1, total_queries, f"Finished query '{query}'")
+
+        if idx < total_queries - 1 and eff_max_delay > 0:
             delay = random.uniform(eff_min_delay, eff_max_delay)
-            time.sleep(delay)
+            if _sleep_with_stop(delay, stop_event):
+                logger.info("Scrape cancelled during delay after query '{}'.", query)
+                break
 
     return summary

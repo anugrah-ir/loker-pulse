@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import duckdb
@@ -300,6 +302,14 @@ def _to_extracted_record(
     return canonical
 
 
+def _sleep_with_stop(delay: float, stop_event: threading.Event | None) -> bool:
+    """Sleep for ``delay`` seconds; return True if interrupted by ``stop_event``."""
+    if stop_event is not None:
+        return stop_event.wait(delay)
+    time.sleep(delay)
+    return False
+
+
 def extract_pending_jobs(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -308,6 +318,8 @@ def extract_pending_jobs(
     extractor_client: LLMExtractorClient | None = None,
     settings: Settings | None = None,
     request_delay_sec: float | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, int]:
     """Extract structured attributes for clean jobs not yet in ``extracted_jobs``."""
     cfg = get_settings() if settings is None else settings
@@ -347,11 +359,25 @@ def extract_pending_jobs(
 
     total_pending = len(pending_rows)
     processed_so_far = 0
+    cancelled = False
 
     for start in range(0, total_pending, eff_batch_size):
+        if cancelled or (stop_event is not None and stop_event.is_set()):
+            logger.info("Extraction cancelled after {}/{} jobs.", processed_so_far, total_pending)
+            break
+
         batch = pending_rows[start : start + eff_batch_size]
         records_to_upsert: list[dict[str, Any]] = []
         for job_uid, title, company, city, description in batch:
+            if stop_event is not None and stop_event.is_set():
+                cancelled = True
+                break
+            if progress_callback is not None:
+                progress_callback(
+                    processed_so_far,
+                    total_pending,
+                    f"Extracting {processed_so_far + 1}/{total_pending}: {title or job_uid}",
+                )
             processed_so_far += 1
             try:
                 extracted = client.extract(
@@ -366,11 +392,22 @@ def extract_pending_jobs(
                 summary["extracted"] += 1
             except Exception as exc:
                 if _is_fatal_api_error(exc):
+                    if records_to_upsert:
+                        upsert_extracted_jobs(conn, records_to_upsert)
                     raise FatalExtractionError(str(exc)) from exc
                 summary["failed"] += 1
                 logger.error("Failed to extract job_uid={}: {}", job_uid, exc)
+            if progress_callback is not None:
+                progress_callback(
+                    processed_so_far,
+                    total_pending,
+                    f"Processed {processed_so_far}/{total_pending} jobs "
+                    f"(extracted={summary['extracted']}, failed={summary['failed']})",
+                )
             if eff_delay > 0 and processed_so_far < total_pending:
-                time.sleep(eff_delay)
+                if _sleep_with_stop(eff_delay, stop_event):
+                    cancelled = True
+                    break
 
         if records_to_upsert:
             upsert_extracted_jobs(conn, records_to_upsert)

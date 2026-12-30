@@ -415,3 +415,72 @@ def test_gemini_extractor_honors_retry_delay_and_batch_pacing(
     assert any(delay >= 12.0 for delay in sleeps)
     assert sleeps.count(4.0) == 2
 
+
+def test_extract_pending_jobs_supports_progress_and_flushes_on_cancel() -> None:
+    """Extractor should report progress, flush current batch, and exit cleanly on cancel."""
+    import threading
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import extract_pending_jobs
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    stop_event = threading.Event()
+    events: list[tuple[int, int, str]] = []
+
+    class CancelAfterFirstExtractor:
+        model_name = "gemini-3.5-flash-lite"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract(self, **kwargs: object) -> JobExtraction:
+            self.calls += 1
+            stop_event.set()
+            return JobExtraction(
+                role_category="Backend",
+                seniority="Mid",
+                min_years_exp=2,
+                work_mode="Hybrid",
+                programming_languages=["Go"],
+                english_proficiency="Plus",
+            )
+
+    rows = [
+        {
+            "job_uid": f"cancel-{i}",
+            "source": "indeed",
+            "url": f"https://example.com/{i}",
+            "title": f"Engineer {i}",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go and PostgreSQL.",
+            "is_duplicate": False,
+        }
+        for i in range(3)
+    ]
+
+    client = CancelAfterFirstExtractor()
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, rows)
+        summary = extract_pending_jobs(
+            conn,
+            limit=3,
+            batch_size=3,
+            extractor_client=client,
+            request_delay_sec=5.0,
+            progress_callback=lambda done, total, msg: events.append((done, total, msg)),
+            stop_event=stop_event,
+        )
+        saved_count = conn.execute("SELECT COUNT(*) FROM extracted_jobs").fetchone()[0]
+
+    assert client.calls == 1
+    assert summary == {"pending": 3, "extracted": 1, "failed": 0}
+    assert saved_count == 1
+    assert events[0][0] == 0
+    assert events[-1][0] == 1
+    assert all(total == 3 for _, total, _ in events)
+
