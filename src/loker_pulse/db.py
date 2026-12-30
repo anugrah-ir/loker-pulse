@@ -182,6 +182,67 @@ def init_db(
     return resolved_path
 
 
+def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    """Return table counts and latest activity timestamps for pipeline status views."""
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        ).fetchall()
+    }
+    required = {"raw_jobs", "clean_jobs", "extracted_jobs"}
+    if not required.issubset(tables):
+        return {
+            "initialized": False,
+            "raw_count": 0,
+            "clean_count": 0,
+            "unique_clean_count": 0,
+            "extracted_count": 0,
+            "pending_extraction_count": 0,
+            "last_scraped_at": None,
+            "last_cleaned_at": None,
+            "last_extracted_at": None,
+        }
+
+    raw_count, last_scraped_at = conn.execute(
+        "SELECT COUNT(*), MAX(scraped_at) FROM raw_jobs"
+    ).fetchone()
+    clean_count, unique_clean_count, last_cleaned_at = conn.execute(
+        """
+        SELECT
+            COUNT(*),
+            COUNT(CASE WHEN COALESCE(is_duplicate, FALSE) = FALSE THEN 1 END),
+            MAX(cleaned_at)
+        FROM clean_jobs
+        """
+    ).fetchone()
+    extracted_count, last_extracted_at = conn.execute(
+        "SELECT COUNT(*), MAX(extracted_at) FROM extracted_jobs"
+    ).fetchone()
+    pending_extraction_count = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM clean_jobs c
+        WHERE COALESCE(c.is_duplicate, FALSE) = FALSE
+          AND c.description_clean IS NOT NULL
+          AND TRIM(c.description_clean) != ''
+          AND c.job_uid NOT IN (SELECT job_uid FROM extracted_jobs)
+        """
+    ).fetchone()[0]
+
+    return {
+        "initialized": True,
+        "raw_count": int(raw_count or 0),
+        "clean_count": int(clean_count or 0),
+        "unique_clean_count": int(unique_clean_count or 0),
+        "extracted_count": int(extracted_count or 0),
+        "pending_extraction_count": int(pending_extraction_count or 0),
+        "last_scraped_at": last_scraped_at,
+        "last_cleaned_at": last_cleaned_at,
+        "last_extracted_at": last_extracted_at,
+    }
+
+
 def _extract_rows(
     records: Sequence[Mapping[str, Any]],
     columns: tuple[str, ...],

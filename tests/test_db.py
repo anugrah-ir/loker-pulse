@@ -182,3 +182,106 @@ def test_upsert_clean_and_extracted_jobs_idempotent() -> None:
         assert ext_row[1] == ["Go", "SQL"]
         assert conn.execute("SELECT COUNT(*) FROM extracted_jobs").fetchone()[0] == 1
         assert isinstance(conn, duckdb.DuckDBPyConnection)
+
+
+def test_get_database_stats_handles_uninitialized_and_populated_db() -> None:
+    """get_database_stats should report readiness, counts, pending count, and timestamps."""
+    from loker_pulse.db import (
+        get_connection,
+        get_database_stats,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+        upsert_raw_jobs,
+    )
+
+    with get_connection(":memory:") as conn:
+        empty_stats = get_database_stats(conn)
+        assert empty_stats["initialized"] is False
+        assert empty_stats["raw_count"] == 0
+        assert empty_stats["pending_extraction_count"] == 0
+
+        init_db(conn)
+        init_stats = get_database_stats(conn)
+        assert init_stats["initialized"] is True
+        assert init_stats["raw_count"] == 0
+        assert init_stats["last_scraped_at"] is None
+
+        upsert_raw_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "u1",
+                    "source": "linkedin",
+                    "title": "Backend Engineer",
+                    "description_raw": "Go and PostgreSQL",
+                },
+                {
+                    "job_uid": "u2",
+                    "source": "indeed",
+                    "title": "Frontend Engineer",
+                    "description_raw": "React and TypeScript",
+                },
+                {
+                    "job_uid": "u3",
+                    "source": "seek",
+                    "title": "Backend Engineer Duplicate",
+                    "description_raw": "Go and PostgreSQL",
+                },
+            ],
+        )
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "u1",
+                    "source": "linkedin",
+                    "title": "Backend Engineer",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "description_clean": "Go and PostgreSQL",
+                    "is_duplicate": False,
+                },
+                {
+                    "job_uid": "u2",
+                    "source": "indeed",
+                    "title": "Frontend Engineer",
+                    "company_normalized": "beta",
+                    "city_normalized": "Bandung",
+                    "description_clean": "React and TypeScript",
+                    "is_duplicate": False,
+                },
+                {
+                    "job_uid": "u3",
+                    "source": "seek",
+                    "title": "Backend Engineer Duplicate",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "description_clean": "Go and PostgreSQL",
+                    "is_duplicate": True,
+                },
+            ],
+        )
+        upsert_extracted_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "u1",
+                    "role_category": "Backend",
+                    "seniority": "Mid",
+                    "work_mode": "Hybrid",
+                    "english_proficiency": "Plus",
+                }
+            ],
+        )
+
+        stats = get_database_stats(conn)
+        assert stats["initialized"] is True
+        assert stats["raw_count"] == 3
+        assert stats["clean_count"] == 3
+        assert stats["unique_clean_count"] == 2
+        assert stats["extracted_count"] == 1
+        assert stats["pending_extraction_count"] == 1
+        assert stats["last_scraped_at"] is not None
+        assert stats["last_cleaned_at"] is not None
+        assert stats["last_extracted_at"] is not None
