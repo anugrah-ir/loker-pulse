@@ -39,6 +39,8 @@ Built to answer data-driven career questions:
 * **LLM Structured Extraction:** Converts unstructured bilingual (Indonesian/English) job descriptions into validated Pydantic schemas extracting role category, seniority, years of experience, hard skills, architecture concepts, AI dev tools, soft skills, and ATS keywords.
 * **Skill Canonicalization:** Maps skill aliases (`ReactJS`, `React.js` -> `React`; `Golang` -> `Go`; `Postgres` -> `PostgreSQL`) for accurate frequency analysis.
 * **Interactive Analytics Dashboard:** Streamlit + Plotly dashboard featuring skill demand rankings, tech stack co-occurrence heatmaps, salary percentile distributions, and an ATS keyword explorer.
+* **Browser-Based Pipeline Control:** Run scraping, cleaning, LLM extraction, full pipeline runs, or demo data seeding directly from the **Data pipeline** page with live progress, run logs, cancellation, and optional in-memory LLM overrides — no CLI required.
+* **Docker-Ready Deployment:** Runs as a self-contained web app via Docker Compose with persistent DuckDB storage under `./data`.
 
 ---
 
@@ -59,43 +61,42 @@ Built to answer data-driven career questions:
 
 ```text
 loker-pulse/
-├── data/                    # Local DuckDB database & exports (gitignored)
+├── .streamlit/
+│   └── config.toml          # Container-ready Streamlit server configuration
+├── data/                    # Persistent DuckDB database & exports (gitignored)
 ├── src/
 │   └── loker_pulse/
-│       ├── cli.py           # Typer CLI entrypoint
+│       ├── cli.py           # Optional Typer CLI entrypoint
 │       ├── config.py        # Environment & pipeline configuration
-│       ├── db.py            # DuckDB schema & repository helpers
+│       ├── db.py            # DuckDB schema, stats, & repository helpers
+│       ├── pipeline.py      # Thread-safe background pipeline runner for the web UI
 │       ├── ingestion/       # JobSpy scraper & query matrix
 │       ├── processing/      # Deduplication, salary parser, skill canonicalizer
 │       ├── extraction/      # Pydantic schemas, prompts, LLM batch extractor
 │       └── analytics/       # DuckDB analytical queries for dashboard
 ├── app/
-│   └── dashboard.py         # Streamlit interactive dashboard
-├── tests/                   # Pytest unit tests
+│   ├── dashboard.py         # Multipage Streamlit entrypoint (auto-initializes DB)
+│   └── app_pages/
+│       ├── overview.py      # Market overview dashboard & empty-state quick start
+│       └── pipeline.py      # Browser-based data pipeline control center
+├── tests/                   # Pytest unit & AppTest tests
+├── .dockerignore
 ├── .env.example             # Environment variable template
+├── compose.yaml             # Docker Compose service definition
+├── Dockerfile               # Production container image
 ├── pyproject.toml           # Project metadata & dependencies
 └── README.md
 ```
 
 ---
 
-## Quickstart
+## Quickstart (Docker — Recommended)
 
-### 1. Clone & Install
+No Python setup or CLI commands are required.
 
-```bash
-git clone https://github.com/<your-username>/loker-pulse.git
-cd loker-pulse
+### 1. (Optional) Configure `.env`
 
-# Using uv (recommended)
-uv venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-uv pip install -e ".[dev]"
-```
-
-### 2. Configure Environment
-
-Copy `.env.example` to `.env` and add your LLM API key:
+Copy `.env.example` to `.env` if you want default LLM credentials preloaded into the container (you can also enter an in-memory API key directly in the web UI):
 
 ```bash
 cp .env.example .env
@@ -108,29 +109,57 @@ LLM_MODEL=gemini-3.5-flash-lite
 DB_PATH=data/loker_pulse.duckdb
 ```
 
-### 3. Run the Pipeline
+### 2. Start the Web App
 
 ```bash
-# Initialize DuckDB tables
-loker-pulse init-db
-
-# Step 1: Scrape jobs from LinkedIn, Indeed, and JobStreet Indonesia
-loker-pulse scrape --results-per-query 50 --hours-old 168
-
-# Step 2: Deduplicate listings and normalize salaries
-loker-pulse clean
-
-# Step 3: Extract structured attributes using LLM & canonicalize skills
-loker-pulse extract --batch-size 20
-
-# Or run the full pipeline end-to-end
-loker-pulse run-all
+docker compose up --build
 ```
 
-### 4. Launch the Dashboard
+Open **http://localhost:8501** in your browser. The DuckDB database is initialized automatically and persisted in `./data/loker_pulse.duckdb`.
+
+* **Market overview:** Explore KPIs, skill rankings, stack co-occurrence heatmaps, salary benchmarks, and ATS keywords. On an empty database, click **Load demo data (150 jobs)** right in the browser to preview immediately.
+* **Data pipeline:** Trigger **Full pipeline** (`scrape -> clean -> extract`), **Scrape jobs**, **Clean & deduplicate**, **LLM extraction**, or **Demo data** from the browser with live progress, run logs, and a **Stop run** button.
+
+---
+
+## Local Development (Optional)
+
+### 1. Install
+
+```bash
+git clone https://github.com/<your-username>/loker-pulse.git
+cd loker-pulse
+
+# Using uv (recommended)
+uv venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+uv pip install -e ".[dev]"
+```
+
+### 2. Launch the Web App Locally
 
 ```bash
 streamlit run app/dashboard.py
+```
+
+### 3. Run Tests & Linter
+
+```bash
+pytest
+ruff check .
+```
+
+### 4. Optional CLI Usage
+
+If you prefer running the ETL pipeline from a terminal (e.g., for cron jobs or CI), the `loker-pulse` CLI is still available:
+
+```bash
+loker-pulse init-db
+loker-pulse seed-demo --count 150
+loker-pulse scrape --results-per-query 50 --hours-old 168
+loker-pulse clean
+loker-pulse extract --batch-size 20
+loker-pulse run-all
 ```
 
 ---
