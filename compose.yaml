@@ -1,0 +1,14 @@
+services:
+  loker-pulse:
+    build: .
+    container_name: loker-pulse
+    ports:
+      - "8501:8501"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DB_PATH: /app/data/loker_pulse.duckdb
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
