@@ -1,4 +1,4 @@
-"""Tests for the LokerPulse Streamlit dashboard using AppTest."""
+"""Tests for the LokerPulse multipage Streamlit web app using AppTest."""
 
 from pathlib import Path
 
@@ -8,28 +8,42 @@ from streamlit.testing.v1 import AppTest
 DASHBOARD_PATH = Path(__file__).resolve().parents[1] / "app" / "dashboard.py"
 
 
-def test_dashboard_renders_gracefully_when_db_missing(
+def test_dashboard_auto_initializes_and_loads_demo_without_cli(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Dashboard should show a helpful setup message instead of crashing if DB is missing."""
+    """Missing DB should auto-initialize and let users load demo data via one button click."""
+    from loker_pulse.pipeline import reset_pipeline_managers
+
+    reset_pipeline_managers()
     missing_db = tmp_path / "missing.duckdb"
     monkeypatch.setenv("DB_PATH", str(missing_db))
 
-    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=15)
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
     at.run()
     assert not at.exception
-    assert len(at.info) >= 1 or len(at.warning) >= 1
+    assert missing_db.exists()
+    assert len(at.info) >= 1
+    assert at.button(key="overview_load_demo_btn").label == "Load demo data (150 jobs)"
+
+    # Click the in-app button and confirm dashboard populates with zero CLI usage
+    at.button(key="overview_load_demo_btn").click().run(timeout=30)
+    assert not at.exception
+    assert len(at.metric) == 4
+    assert at.metric[0].value == "150"
+    reset_pipeline_managers()
 
 
 def test_dashboard_renders_all_tabs_with_seeded_data(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Dashboard should render metrics, charts, filters, and job explorer with seeded data."""
+    """Overview page should render metrics, charts, filters, and job explorer with seeded data."""
     from loker_pulse.db import get_connection, init_db
+    from loker_pulse.pipeline import reset_pipeline_managers
     from loker_pulse.seed import seed_demo_data
 
+    reset_pipeline_managers()
     db_file = tmp_path / "dashboard_demo.duckdb"
     with get_connection(db_file) as conn:
         init_db(conn)
@@ -40,15 +54,57 @@ def test_dashboard_renders_all_tabs_with_seeded_data(
     at.run()
     assert not at.exception
 
-    # Verify KPI metrics and 5 tabs exist
     assert len(at.metric) == 4
     assert at.metric[0].value == "40"
     assert len(at.tabs) == 5
-
-    # Verify sidebar filters exist (role, seniority, work_mode, city, source)
     assert len(at.sidebar.multiselect) >= 5
 
-    # Verify Tab 5 search input filters gracefully without exception
-    assert len(at.text_input) >= 1
-    at.text_input[0].input("Backend").run()
+    at.text_input(key="explorer_search").input("Backend").run()
     assert not at.exception
+    reset_pipeline_managers()
+
+
+def test_pipeline_page_renders_and_triggers_seed_and_clean(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Data pipeline page should expose browser controls and execute seed/clean tasks."""
+    from loker_pulse.pipeline import get_pipeline_manager, reset_pipeline_managers
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "pipeline_ui.duckdb"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    at.switch_page("app_pages/pipeline.py").run(timeout=20)
+    assert not at.exception
+    assert len(at.metric) == 4
+    assert at.metric[0].value == "0"
+    assert len(at.tabs) == 5
+
+    # Submit the Demo data form to seed 20 jobs via the browser UI
+    at.number_input(key="demo_count").set_value(20)
+    at.form(key="form_seed_demo").form_submit_button[0].click().run(timeout=20)
+    assert not at.exception
+
+    manager = get_pipeline_manager(db_file)
+    snap = manager.wait(timeout=15)
+    assert snap.status == "completed"
+
+    # Rerun page to verify updated DB metrics reflect seeded data
+    at.run(timeout=20)
+    assert not at.exception
+    assert at.metric[0].value == "20"
+    assert at.metric[1].value == "20"
+    assert at.metric[2].value == "20"
+    assert at.metric[3].value == "0"
+
+    # Trigger clean & deduplicate form
+    at.form(key="form_clean").form_submit_button[0].click().run(timeout=20)
+    assert not at.exception
+    snap_clean = manager.wait(timeout=15)
+    assert snap_clean.status == "completed"
+    reset_pipeline_managers()
