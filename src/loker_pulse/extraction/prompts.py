@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+PROMPT_VERSION = "v1"
+
 SYSTEM_PROMPT = """You are an expert technical recruiter and labor market analyst specializing in \
 Indonesian software engineering job postings.
 

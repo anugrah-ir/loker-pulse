@@ -234,14 +234,19 @@ def test_gemini_and_openai_clients_parse_structured_responses(
     assert res_gem.role_category == "Full Stack"
     assert res_gem.programming_languages == ["TypeScript"]
 
-    def fake_post(url: str, **kwargs: object) -> object:
-        assert url == "https://api.example.com/v1/chat/completions"
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"choices": [{"message": {"content": sample_json}}]},
-        )
+    class FakeSession:
+        def post(self, url: str, **kwargs: object) -> object:
+            assert url == "https://api.example.com/v1/chat/completions"
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"choices": [{"message": {"content": sample_json}}]},
+            )
 
-    monkeypatch.setattr("loker_pulse.extraction.extractor.requests.post", fake_post)
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("loker_pulse.extraction.extractor.requests.Session", FakeSession)
     oa = OpenAICompatibleJobExtractor(
         api_key="oa-key",
         model_name="gpt-4o-mini",
@@ -551,4 +556,294 @@ def test_extract_pending_jobs_skips_non_swe_by_default() -> None:
         )
         assert summary_all == {"pending": 1, "extracted": 1, "failed": 0}
         assert rec.titles == ["Mechanical Design Engineer"]
+
+
+def test_extract_pending_jobs_dead_letters_and_prioritizes_fresh_jobs() -> None:
+    """Failing rows should be tracked, deprioritized behind fresh rows, and dead-lettered."""
+    from loker_pulse.db import get_connection, get_database_stats, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import extract_pending_jobs
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    class FailingExtractor:
+        model_name = "gemini-3.5-flash-lite"
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def extract(self, *, title: str, description: str, **kwargs: object) -> JobExtraction:
+            self.seen.append(title)
+            if "BAD" in description:
+                raise RuntimeError("Invalid JSON response")
+            return JobExtraction(
+                role_category="Backend",
+                seniority="Mid",
+                min_years_exp=2,
+                work_mode="Hybrid",
+                english_proficiency="Plus",
+            )
+
+    rows = [
+        {
+            "job_uid": "bad-newer",
+            "source": "indeed",
+            "url": "https://example.com/bad",
+            "title": "Bad Newer Job",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "posted_at": date(2026, 12, 20),
+            "description_clean": "BAD payload",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "good-older",
+            "source": "indeed",
+            "url": "https://example.com/good",
+            "title": "Good Older Job",
+            "company_normalized": "beta",
+            "city_normalized": "Jakarta",
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go and PostgreSQL",
+            "is_duplicate": False,
+        },
+    ]
+
+    client = FailingExtractor()
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, rows)
+
+        # Attempt 1: bad-newer fails once (recorded as failed, attempts=1)
+        summary1 = extract_pending_jobs(
+            conn, limit=1, max_attempts=2, extractor_client=client
+        )
+        assert summary1 == {"pending": 1, "extracted": 0, "failed": 1}
+        assert get_database_stats(conn)["failed_extraction_count"] == 1
+
+        # Next run with limit=1 must pick unattempted good-older ahead of failing bad-newer!
+        client.seen.clear()
+        summary2 = extract_pending_jobs(
+            conn, limit=1, max_attempts=2, extractor_client=client
+        )
+        assert summary2 == {"pending": 1, "extracted": 1, "failed": 0}
+        assert client.seen == ["Good Older Job"]
+
+        # Next run retries bad-newer and transitions it to dead_letter
+        summary3 = extract_pending_jobs(
+            conn, limit=5, max_attempts=2, extractor_client=client
+        )
+        assert summary3 == {"pending": 1, "extracted": 0, "failed": 1}
+        stats = get_database_stats(conn)
+        assert stats["dead_letter_count"] == 1
+        assert stats["pending_extraction_count"] == 0
+
+        # Subsequent run skips dead_letter row unless retry_failed=True
+        client.seen.clear()
+        summary4 = extract_pending_jobs(
+            conn, limit=5, max_attempts=2, extractor_client=client
+        )
+        assert summary4 == {"pending": 0, "extracted": 0, "failed": 0}
+        assert client.seen == []
+
+
+def test_daily_quota_error_fails_fast_without_retrying() -> None:
+    """Daily 429 quota exhaustion should raise QuotaExhaustedError without retrying."""
+    from google.genai import errors as genai_errors
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import (
+        GeminiJobExtractor,
+        QuotaExhaustedError,
+        extract_pending_jobs,
+    )
+
+    calls = {"count": 0}
+
+    class DailyQuotaModels:
+        def generate_content(self, **kwargs: object) -> object:
+            calls["count"] += 1
+            raise genai_errors.ClientError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel.",
+                    }
+                },
+                None,
+            )
+
+    class FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = DailyQuotaModels()
+
+    import loker_pulse.extraction.extractor as ext_mod
+
+    orig_client = ext_mod.genai.Client
+    ext_mod.genai.Client = FakeClient  # type: ignore[misc]
+    try:
+        gem = GeminiJobExtractor(api_key="gem-key")
+        with get_connection(":memory:") as conn:
+            init_db(conn)
+            upsert_clean_jobs(
+                conn,
+                [
+                    {
+                        "job_uid": "q1",
+                        "source": "indeed",
+                        "url": "https://example.com/q1",
+                        "title": "Backend Engineer",
+                        "company_normalized": "acme",
+                        "city_normalized": "Jakarta",
+                        "posted_at": date(2026, 12, 10),
+                        "description_clean": "Go role.",
+                        "is_duplicate": False,
+                    }
+                ],
+            )
+            with pytest.raises(QuotaExhaustedError):
+                extract_pending_jobs(conn, limit=5, extractor_client=gem)
+    finally:
+        ext_mod.genai.Client = orig_client
+
+    assert calls["count"] == 1
+
+
+def test_openai_client_reuses_session_strips_fences_and_falls_back_from_json_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAI client should reuse requests.Session, fallback on 400 json_schema, and parse."""
+    from types import SimpleNamespace
+
+    import requests
+
+    from loker_pulse.extraction.extractor import OpenAICompatibleJobExtractor
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    sample_json = JobExtraction(
+        role_category="Backend",
+        seniority="Senior",
+        min_years_exp=5,
+        work_mode="Remote",
+        programming_languages=["Go"],
+        english_proficiency="Required",
+    ).model_dump_json()
+
+    recorded_modes: list[str] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+            self.post_calls = 0
+
+        def post(
+            self,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, object],
+            timeout: float,
+        ):
+            self.post_calls += 1
+            mode = json["response_format"]["type"]  # type: ignore[index]
+            recorded_modes.append(mode)
+            if mode == "json_schema":
+                resp = SimpleNamespace(
+                    status_code=400,
+                    text="json_schema response_format is not supported",
+                    headers={},
+                )
+
+                def _raise() -> None:
+                    raise requests.HTTPError("400 Bad Request", response=resp)  # type: ignore[arg-type]
+
+                return SimpleNamespace(status_code=400, text=resp.text, raise_for_status=_raise)
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {
+                    "choices": [{"message": {"content": f"```json\n{sample_json}\n```"}}]
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    sessions: list[FakeSession] = []
+
+    def _make_session() -> FakeSession:
+        sess = FakeSession()
+        sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr("loker_pulse.extraction.extractor.requests.Session", _make_session)
+    client = OpenAICompatibleJobExtractor(api_key="oa-key", model_name="custom-model")
+    res1 = client.extract(title="Go Dev", company="Acme", location="Jakarta", description="Go")
+    res2 = client.extract(title="Go Dev 2", company="Acme", location="Jakarta", description="Go")
+    client.close()
+
+    assert len(sessions) == 1
+    assert sessions[0].closed is True
+    assert res1.programming_languages == ["Go"]
+    assert res2.work_mode == "Remote"
+    # First call tried json_schema -> fell back to json_object; second call remembered json_object
+    assert recorded_modes == ["json_schema", "json_object", "json_object"]
+
+
+def test_extract_pending_jobs_supports_concurrency_and_persists_prompt_metadata() -> None:
+    """Concurrent extraction should persist all rows with prompt_version and content_hash."""
+    import threading
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import extract_pending_jobs
+    from loker_pulse.extraction.prompts import PROMPT_VERSION
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class ConcurrentExtractor:
+        model_name = "gemini-3.5-flash-lite"
+
+        def extract(self, *, title: str, **kwargs: object) -> JobExtraction:
+            barrier.wait()
+            return JobExtraction(
+                role_category="Backend",
+                seniority="Mid",
+                min_years_exp=3,
+                work_mode="Hybrid",
+                programming_languages=["Go"],
+                english_proficiency="Plus",
+            )
+
+    rows = [
+        {
+            "job_uid": f"conc-{i}",
+            "source": "indeed",
+            "url": f"https://example.com/{i}",
+            "title": f"Backend {i}",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "posted_at": date(2026, 12, 10),
+            "description_clean": f"Go service {i}",
+            "is_duplicate": False,
+        }
+        for i in range(2)
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, rows)
+        summary = extract_pending_jobs(
+            conn,
+            limit=2,
+            batch_size=2,
+            max_workers=2,
+            extractor_client=ConcurrentExtractor(),
+        )
+        assert summary == {"pending": 2, "extracted": 2, "failed": 0}
+        meta = conn.execute(
+            "SELECT prompt_version, content_hash FROM extracted_jobs ORDER BY job_uid"
+        ).fetchall()
+        assert len(meta) == 2
+        assert all(pv == PROMPT_VERSION and ch and len(ch) == 64 for pv, ch in meta)
 
