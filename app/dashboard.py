@@ -41,6 +41,15 @@ page = st.navigation(
             ),
         ),
         st.Page(
+            "app_pages/resume.py",
+            title="Resume matcher",
+            icon=":material/description:",
+            help=(
+                "Compare your resume or skills against live Indonesian SWE demand to "
+                "find skill gaps, missing ATS keywords, salary lift, and best-fit roles."
+            ),
+        ),
+        st.Page(
             "app_pages/pipeline.py",
             title="Data pipeline",
             icon=":material/sync:",

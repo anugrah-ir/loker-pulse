@@ -286,6 +286,36 @@ def test_pipeline_page_llm_override_updates_model_live_outside_form(
     reset_pipeline_managers()
 
 
+def test_resume_matcher_page_analyzes_pasted_skills(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Resume matcher page should detect skills from pasted text and render gap metrics."""
+    from loker_pulse.db import get_connection, init_db
+    from loker_pulse.pipeline import reset_pipeline_managers
+    from loker_pulse.seed import seed_demo_data
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "resume_ui.duckdb"
+    with get_connection(db_file) as conn:
+        init_db(conn)
+        seed_demo_data(conn, count=25, random_seed=12)
+
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    at.switch_page("app_pages/resume.py").run(timeout=20)
+    assert not at.exception
+
+    at.text_area(key="resume_pasted_text").set_value(
+        "Experienced in Go, PostgreSQL, Docker, and React."
+    ).run(timeout=20)
+    assert not at.exception
+    assert len(at.metric) == 4
+    assert at.metric[0].value == "25"
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
