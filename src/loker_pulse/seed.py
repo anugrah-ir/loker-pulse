@@ -205,7 +205,7 @@ def seed_demo_data(
         return {"seeded_count": 0, "raw_inserted": 0, "raw_skipped": 0}
 
     rng = random.Random(random_seed)
-    ref_date = base_date or date(2026, 12, 18)
+    ref_date = base_date or date.today()
 
     raw_records: list[dict[str, Any]] = []
     clean_records: list[dict[str, Any]] = []

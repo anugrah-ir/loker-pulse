@@ -204,3 +204,35 @@ def test_sanitize_http_url_blocks_non_http_schemes() -> None:
     )
     recs = dataframe_to_raw_records(df, search_term="Backend")
     assert recs[0]["url"] is None
+
+
+def test_scrape_retries_stop_immediately_when_cancelled() -> None:
+    """stop_event should abort retry attempts and backoff immediately."""
+    import threading
+
+    from loker_pulse.db import get_connection, init_db
+    from loker_pulse.ingestion.scraper import scrape_indonesia_jobs
+
+    stop_event = threading.Event()
+    attempts = {"count": 0}
+
+    def failing_scrape(**kwargs: object) -> pd.DataFrame:
+        attempts["count"] += 1
+        stop_event.set()
+        raise RuntimeError("transient error")
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        summary = scrape_indonesia_jobs(
+            conn=conn,
+            queries=["Backend Developer"],
+            sites=["indeed"],
+            min_delay_sec=0.0,
+            max_delay_sec=0.0,
+            scrape_fn=failing_scrape,
+            max_retries=5,
+            stop_event=stop_event,
+        )
+
+    assert attempts["count"] == 1
+    assert summary["queries_failed"] == 0

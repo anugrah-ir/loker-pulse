@@ -15,7 +15,7 @@ import duckdb
 import pandas as pd
 from jobspy import scrape_jobs
 from loguru import logger
-from tenacity import Retrying, stop_after_attempt, wait_exponential
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from loker_pulse.config import get_settings
 from loker_pulse.db import compute_job_uid, upsert_raw_jobs
@@ -168,6 +168,10 @@ def dataframe_to_raw_records(
     return records
 
 
+class _ScrapeCancelledError(RuntimeError):
+    """Internal signal raised when a scrape retry wait is interrupted by stop_event."""
+
+
 def _invoke_scrape_with_retry(
     scrape_fn: Callable[..., pd.DataFrame],
     *,
@@ -176,14 +180,28 @@ def _invoke_scrape_with_retry(
     results_per_query: int,
     hours_old: int,
     max_retries: int,
+    stop_event: threading.Event | None = None,
 ) -> pd.DataFrame:
+    def _should_retry(exc: BaseException) -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        return not isinstance(exc, (_ScrapeCancelledError, ValueError, TypeError))
+
+    def _sleep(delay: float) -> None:
+        if _sleep_with_stop(delay, stop_event):
+            raise _ScrapeCancelledError("Scrape cancelled during retry backoff.")
+
     retrying = Retrying(
         stop=stop_after_attempt(max(1, max_retries)),
         wait=wait_exponential(multiplier=1, min=1, max=8),
+        retry=retry_if_exception(_should_retry),
+        sleep=_sleep,
         reraise=True,
     )
     for attempt in retrying:
         with attempt:
+            if stop_event is not None and stop_event.is_set():
+                raise _ScrapeCancelledError("Scrape cancelled.")
             return scrape_fn(
                 site_name=site_name,
                 search_term=search_term,
@@ -258,12 +276,19 @@ def scrape_indonesia_jobs(
                 results_per_query=results_per_query,
                 hours_old=hours_old,
                 max_retries=max_retries,
+                stop_event=stop_event,
             )
             if isinstance(df, pd.DataFrame) and not df.empty:
                 query_frames.append(df)
             if isinstance(df, pd.DataFrame) and df.attrs.get("errors"):
                 logger.warning("Partial portal errors for '{}': {}", query, df.attrs["errors"])
+        except _ScrapeCancelledError:
+            logger.info("Scrape cancelled during query '{}'.", query)
+            break
         except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("Scrape cancelled during query '{}'.", query)
+                break
             logger.warning("Multi-site scrape failed for '{}': {}", query, exc)
             if len(site_list) > 1:
                 any_succeeded = False
@@ -278,10 +303,13 @@ def scrape_indonesia_jobs(
                             results_per_query=results_per_query,
                             hours_old=hours_old,
                             max_retries=max_retries,
+                            stop_event=stop_event,
                         )
                         any_succeeded = True
                         if isinstance(site_df, pd.DataFrame) and not site_df.empty:
                             query_frames.append(site_df)
+                    except _ScrapeCancelledError:
+                        break
                     except Exception as site_exc:
                         logger.error(
                             "Scrape failed for site='{}' query='{}': {}",
@@ -289,7 +317,7 @@ def scrape_indonesia_jobs(
                             query,
                             site_exc,
                         )
-                if not any_succeeded:
+                if not any_succeeded and not (stop_event is not None and stop_event.is_set()):
                     summary["queries_failed"] += 1
             else:
                 summary["queries_failed"] += 1
