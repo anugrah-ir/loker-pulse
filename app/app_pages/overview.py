@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
 import duckdb
 import pandas as pd
 import plotly.express as px
@@ -19,8 +23,112 @@ from loker_pulse.analytics.queries import (
     search_job_listings,
 )
 from loker_pulse.config import get_settings
-from loker_pulse.db import get_connection, init_schema
+from loker_pulse.db import get_connection
 from loker_pulse.pipeline import PipelineBusyError, get_pipeline_manager
+
+
+@contextmanager
+def _open_read_conn(db_path_str: str) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open DuckDB read-only, falling back to read-write if a worker holds a RW connection."""
+    try:
+        with get_connection(db_path_str, read_only=True) as conn:
+            yield conn
+    except duckdb.ConnectionException:
+        with get_connection(db_path_str, read_only=False) as conn:
+            yield conn
+
+
+def _db_cache_token(db_path: Path, data_version: int) -> tuple[str, int, int]:
+    resolved = db_path.resolve()
+    mtime_ns = resolved.stat().st_mtime_ns if resolved.exists() else 0
+    return (str(resolved), data_version, mtime_ns)
+
+
+@st.cache_data(ttl=60, max_entries=64, show_spinner=False)
+def _load_summary_kpis(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    filters: MarketFilters | None = None,
+) -> dict[str, object]:
+    with _open_read_conn(db_path_str) as conn:
+        return get_summary_kpis(conn, filters=filters)
+
+
+@st.cache_data(ttl=60, max_entries=64, show_spinner=False)
+def _load_filter_options(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    exclude_other_roles: bool,
+) -> dict[str, list[str]]:
+    with _open_read_conn(db_path_str) as conn:
+        return get_filter_options(conn, exclude_other_roles=exclude_other_roles)
+
+
+@st.cache_data(ttl=60, max_entries=128, show_spinner=False)
+def _load_top_skills(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    skill_column: str,
+    limit: int,
+    filters: MarketFilters,
+) -> pd.DataFrame:
+    with _open_read_conn(db_path_str) as conn:
+        return get_top_skills(conn, skill_column=skill_column, limit=limit, filters=filters)
+
+
+@st.cache_data(ttl=60, max_entries=128, show_spinner=False)
+def _load_categorical(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    column: str,
+    filters: MarketFilters,
+) -> pd.DataFrame:
+    with _open_read_conn(db_path_str) as conn:
+        return get_categorical_distribution(conn, column, filters=filters)
+
+
+@st.cache_data(ttl=60, max_entries=32, show_spinner=False)
+def _load_cooccurrence(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    top_n: int,
+    filters: MarketFilters,
+) -> pd.DataFrame:
+    with _open_read_conn(db_path_str) as conn:
+        return get_skill_cooccurrence(conn, top_n=top_n, filters=filters)
+
+
+@st.cache_data(ttl=60, max_entries=32, show_spinner=False)
+def _load_salary_data(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    group_col: str,
+    filters: MarketFilters,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    with _open_read_conn(db_path_str) as conn:
+        return (
+            get_salary_samples(conn, filters=filters),
+            get_salary_benchmarks(conn, group_by=group_col, filters=filters),
+        )
+
+
+@st.cache_data(ttl=60, max_entries=64, show_spinner=False)
+def _load_job_listings(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    search_text: str,
+    filters: MarketFilters,
+    limit: int = 200,
+) -> pd.DataFrame:
+    with _open_read_conn(db_path_str) as conn:
+        return search_job_listings(conn, search_text=search_text, filters=filters, limit=limit)
 
 
 def _format_idr(amount: int | float | None) -> str:
@@ -30,7 +138,7 @@ def _format_idr(amount: int | float | None) -> str:
 
 
 def _render_skill_bar_chart(
-    conn: duckdb.DuckDBPyConnection,
+    cache_token: tuple[str, int, int],
     *,
     skill_column: str,
     title: str,
@@ -39,7 +147,7 @@ def _render_skill_bar_chart(
     color_hex: str,
     alt_text: str,
 ) -> None:
-    df = get_top_skills(conn, skill_column=skill_column, limit=limit, filters=filters)
+    df = _load_top_skills(*cache_token, skill_column=skill_column, limit=limit, filters=filters)
     st.subheader(title)
     if df.empty:
         st.caption("No extracted skills match the current filter selection.")
@@ -134,139 +242,143 @@ def _clear_hidden_other_role() -> None:
             st.session_state["filter_roles"] = [r for r in current if r != "Other"]
 
 
-with get_connection(db_path, read_only=False) as conn:
-    init_schema(conn)
-    kpis_all = get_summary_kpis(conn)
+cache_token = _db_cache_token(db_path, manager.get_data_version())
+kpis_all = _load_summary_kpis(*cache_token)
 
-    if kpis_all["total_jobs"] == 0:
-        st.info(
-            "Your database is ready, but it contains no cleaned job listings yet. "
-            "Load sample data to explore immediately or run the full scraper from "
-            "the Data pipeline page.",
-            title="No job listings loaded yet",
-            icon=":material/info:",
-        )
-        with st.container(horizontal=True, vertical_alignment="center"):
-            if st.button(
-                "Load demo data (150 jobs)",
-                type="primary",
-                icon=":material/science:",
-                key="overview_load_demo_btn",
-                disabled=manager.is_running(),
-            ):
-                try:
-                    with st.spinner("Loading 150 synthetic demo jobs..."):
-                        manager.start_seed_demo(count=150)
-                        snap = manager.wait(timeout=30)
-                    if snap.status == "failed":
-                        st.error(
-                            snap.error or "Failed to load demo data.",
-                            title="Demo seeding failed",
-                        )
-                    else:
-                        st.rerun()
-                except PipelineBusyError as exc:
-                    st.warning(str(exc), title="Pipeline busy")
-
-            if st.button(
-                "Open data pipeline",
-                icon=":material/sync:",
-                key="overview_open_pipeline_btn",
-            ):
-                st.switch_page("app_pages/pipeline.py")
-        st.stop()
-
-    with st.sidebar:
-        st.header("Market filters")
-        exclude_other_roles = st.toggle(
-            "Hide non-SWE ('Other') roles",
-            value=True,
-            help=(
-                "Excludes postings flagged as non-software during cleaning and "
-                "listings extracted under the 'Other' role category."
-            ),
-            on_change=_clear_hidden_other_role,
-            key="filter_exclude_other",
-        )
-        options = get_filter_options(conn, exclude_other_roles=exclude_other_roles)
-        selected_roles = st.multiselect(
-            "Role category",
-            options["role_category"],
-            key="filter_roles",
-        )
-        selected_seniority = st.multiselect(
-            "Seniority",
-            options["seniority"],
-            key="filter_seniority",
-        )
-        selected_work_modes = st.multiselect(
-            "Work mode",
-            options["work_mode"],
-            key="filter_work_modes",
-        )
-        selected_cities = st.multiselect(
-            "City",
-            options["city_normalized"],
-            key="filter_cities",
-        )
-        selected_sources = st.multiselect(
-            "Source portal",
-            options["source"],
-            key="filter_sources",
-        )
-        st.divider()
-        st.page_link(
-            "app_pages/pipeline.py",
-            label="Manage data pipeline",
-            icon=":material/sync:",
-        )
+if kpis_all["total_jobs"] == 0:
+    st.info(
+        "Your database is ready, but it contains no cleaned job listings yet. "
+        "Load sample data to explore immediately or run the full scraper from "
+        "the Data pipeline page.",
+        title="No job listings loaded yet",
+        icon=":material/info:",
+    )
+    with st.container(horizontal=True, vertical_alignment="center"):
         if st.button(
-            "Refresh data",
-            icon=":material/refresh:",
-            width="stretch",
-            key="overview_refresh_btn",
+            "Load demo data (150 jobs)",
+            type="primary",
+            icon=":material/science:",
+            key="overview_load_demo_btn",
+            disabled=manager.is_running(),
         ):
-            st.rerun()
-        st.caption(f"Database: `{db_path}`")
+            try:
+                with st.spinner("Loading 150 synthetic demo jobs..."):
+                    manager.start_seed_demo(count=150)
+                    snap = manager.wait(timeout=30)
+                if snap.status == "failed":
+                    st.error(
+                        snap.error or "Failed to load demo data.",
+                        title="Demo seeding failed",
+                    )
+                else:
+                    st.cache_data.clear()
+                    st.rerun()
+            except PipelineBusyError as exc:
+                st.warning(str(exc), title="Pipeline busy")
 
-    filters = MarketFilters(
-        role_categories=selected_roles or None,
-        seniorities=selected_seniority or None,
-        work_modes=selected_work_modes or None,
-        cities=selected_cities or None,
-        sources=selected_sources or None,
-        exclude_other_roles=exclude_other_roles,
+        if st.button(
+            "Open data pipeline",
+            icon=":material/sync:",
+            key="overview_open_pipeline_btn",
+        ):
+            st.switch_page("app_pages/pipeline.py")
+    st.stop()
+
+with st.sidebar:
+    st.header("Market filters")
+    exclude_other_roles = st.toggle(
+        "Hide non-SWE ('Other') roles",
+        value=True,
+        help=(
+            "Excludes postings flagged as non-software during cleaning and "
+            "listings extracted under the 'Other' role category."
+        ),
+        on_change=_clear_hidden_other_role,
+        key="filter_exclude_other",
+    )
+    options = _load_filter_options(*cache_token, exclude_other_roles=exclude_other_roles)
+    selected_roles = st.multiselect(
+        "Role category",
+        options["role_category"],
+        key="filter_roles",
+    )
+    selected_seniority = st.multiselect(
+        "Seniority",
+        options["seniority"],
+        key="filter_seniority",
+    )
+    selected_work_modes = st.multiselect(
+        "Work mode",
+        options["work_mode"],
+        key="filter_work_modes",
+    )
+    selected_cities = st.multiselect(
+        "City",
+        options["city_normalized"],
+        key="filter_cities",
+    )
+    selected_sources = st.multiselect(
+        "Source portal",
+        options["source"],
+        key="filter_sources",
+    )
+    st.divider()
+    st.page_link(
+        "app_pages/pipeline.py",
+        label="Manage data pipeline",
+        icon=":material/sync:",
+    )
+    if st.button(
+        "Refresh data",
+        icon=":material/refresh:",
+        width="stretch",
+        key="overview_refresh_btn",
+    ):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption(f"Database: `{db_path}`")
+
+filters = MarketFilters(
+    role_categories=tuple(selected_roles) if selected_roles else None,
+    seniorities=tuple(selected_seniority) if selected_seniority else None,
+    work_modes=tuple(selected_work_modes) if selected_work_modes else None,
+    cities=tuple(selected_cities) if selected_cities else None,
+    sources=tuple(selected_sources) if selected_sources else None,
+    exclude_other_roles=exclude_other_roles,
+)
+
+kpis = _load_summary_kpis(*cache_token, filters=filters)
+if kpis["total_jobs"] == 0:
+    st.warning(
+        "No job postings match the selected sidebar filters. "
+        "Clear one or more filters to view results.",
+        title="No matching jobs",
+    )
+    st.stop()
+
+if int(kpis["extracted_jobs"]) < int(kpis["total_jobs"]):
+    unextracted = int(kpis["total_jobs"]) - int(kpis["extracted_jobs"])
+    st.info(
+        f"**{kpis['extracted_jobs']:,} of {kpis['total_jobs']:,}** matching clean listings "
+        f"have extracted skill attributes ({unextracted:,} unextracted). Skill charts and "
+        "work-mode shares reflect extracted postings only.",
+        title="Partial extraction coverage",
+        icon=":material/info:",
     )
 
-    kpis = get_summary_kpis(conn, filters=filters)
-    if kpis["total_jobs"] == 0:
-        st.warning(
-            "No job postings match the selected sidebar filters. "
-            "Clear one or more filters to view results.",
-            title="No matching jobs",
-        )
-        st.stop()
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    [
+        "Market overview",
+        "Tech stack demand",
+        "Stack co-occurrence",
+        "Salary benchmark",
+        "Resume & ATS explorer",
+    ],
+    on_change="rerun",
+    key="overview_tabs",
+)
 
-    if kpis["extracted_jobs"] < kpis["total_jobs"]:
-        unextracted = kpis["total_jobs"] - kpis["extracted_jobs"]
-        st.info(
-            f"**{kpis['extracted_jobs']:,} of {kpis['total_jobs']:,}** matching clean listings "
-            f"have extracted skill attributes ({unextracted:,} unextracted). Skill charts and "
-            "work-mode shares reflect extracted postings only.",
-            title="Partial extraction coverage",
-            icon=":material/info:",
-        )
-
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
-        [
-            "Market overview",
-            "Tech stack demand",
-            "Stack co-occurrence",
-            "Salary benchmark",
-            "Resume & ATS explorer",
-        ]
-    )
-
+if tab1.open:
     with tab1:
         col1, col2, col3, col4 = st.columns(4)
         col1.metric(
@@ -312,7 +424,7 @@ with get_connection(db_path, read_only=False) as conn:
             height="stretch",
         )
 
-        role_df = get_categorical_distribution(conn, "role_category", filters=filters)
+        role_df = _load_categorical(*cache_token, column="role_category", filters=filters)
         st.subheader("Role category distribution")
         if not role_df.empty:
             role_fig = px.bar(
@@ -333,16 +445,16 @@ with get_connection(db_path, read_only=False) as conn:
 
         left_col, right_col = st.columns(2)
         with left_col:
-            work_df = get_categorical_distribution(conn, "work_mode", filters=filters)
+            work_df = _load_categorical(*cache_token, column="work_mode", filters=filters)
             _render_donut_chart(
                 work_df,
                 title="Work mode split",
                 alt_text="Share of filtered job postings by remote, hybrid, or onsite work mode",
             )
         with right_col:
-            eng_df = get_categorical_distribution(
-                conn,
-                "english_proficiency",
+            eng_df = _load_categorical(
+                *cache_token,
+                column="english_proficiency",
                 filters=filters,
             )
             _render_donut_chart(
@@ -351,6 +463,7 @@ with get_connection(db_path, read_only=False) as conn:
                 alt_text="Share of filtered job postings by stated English requirement",
             )
 
+if tab2.open:
     with tab2:
         top_n_skills = st.slider(
             "Top skills per category",
@@ -362,7 +475,7 @@ with get_connection(db_path, read_only=False) as conn:
         col_a, col_b = st.columns(2)
         with col_a:
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="programming_languages",
                 title="Programming languages",
                 limit=top_n_skills,
@@ -371,7 +484,7 @@ with get_connection(db_path, read_only=False) as conn:
                 alt_text="Most requested programming languages across filtered job postings",
             )
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="databases",
                 title="Databases & storage",
                 limit=top_n_skills,
@@ -381,7 +494,7 @@ with get_connection(db_path, read_only=False) as conn:
             )
         with col_b:
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="frameworks_libraries",
                 title="Frameworks & libraries",
                 limit=top_n_skills,
@@ -390,7 +503,7 @@ with get_connection(db_path, read_only=False) as conn:
                 alt_text="Most requested frameworks and libraries across filtered job postings",
             )
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="cloud_devops_tools",
                 title="Cloud & DevOps tools",
                 limit=top_n_skills,
@@ -399,7 +512,7 @@ with get_connection(db_path, read_only=False) as conn:
                 alt_text="Most requested cloud and DevOps tools across filtered job postings",
             )
         _render_skill_bar_chart(
-            conn,
+            cache_token,
             skill_column="ai_dev_tools",
             title="AI developer tools",
             limit=top_n_skills,
@@ -408,6 +521,7 @@ with get_connection(db_path, read_only=False) as conn:
             alt_text="Most requested AI developer tools across filtered job postings",
         )
 
+if tab3.open:
     with tab3:
         st.subheader("Tech stack co-occurrence heatmap")
         st.caption(
@@ -420,7 +534,7 @@ with get_connection(db_path, read_only=False) as conn:
             value=15,
             key="cooc_top_n",
         )
-        matrix = get_skill_cooccurrence(conn, top_n=cooc_top_n, filters=filters)
+        matrix = _load_cooccurrence(*cache_token, top_n=cooc_top_n, filters=filters)
         if matrix.empty:
             st.info("Not enough extracted technical skills to build a co-occurrence matrix.")
         else:
@@ -437,6 +551,7 @@ with get_connection(db_path, read_only=False) as conn:
                 alt="Pairwise co-occurrence counts among the most demanded technical skills",
             )
 
+if tab4.open:
     with tab4:
         st.subheader("Monthly IDR salary benchmarks")
         st.info(
@@ -459,8 +574,7 @@ with get_connection(db_path, read_only=False) as conn:
         )
         group_col = group_label_map[selected_group_label]
 
-        samples_df = get_salary_samples(conn, filters=filters)
-        bench_df = get_salary_benchmarks(conn, group_by=group_col, filters=filters)
+        samples_df, bench_df = _load_salary_data(*cache_token, group_col=group_col, filters=filters)
 
         if samples_df.empty or bench_df.empty:
             st.warning("No disclosed salary records match the current filter selection.")
@@ -503,11 +617,12 @@ with get_connection(db_path, read_only=False) as conn:
                 alt=f"Monthly IDR salary percentiles grouped by {selected_group_label}",
             )
 
+if tab5.open:
     with tab5:
         kw_col, soft_col = st.columns(2)
         with kw_col:
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="ats_keywords",
                 title="Top ATS resume keywords",
                 limit=15,
@@ -517,7 +632,7 @@ with get_connection(db_path, read_only=False) as conn:
             )
         with soft_col:
             _render_skill_bar_chart(
-                conn,
+                cache_token,
                 skill_column="soft_skills",
                 title="Top soft skills",
                 limit=15,
@@ -532,8 +647,8 @@ with get_connection(db_path, read_only=False) as conn:
             placeholder="e.g., Go, Jakarta, Kubernetes, React...",
             key="explorer_search",
         )
-        listings_df = search_job_listings(
-            conn,
+        listings_df = _load_job_listings(
+            *cache_token,
             search_text=search_query,
             filters=filters,
             limit=200,

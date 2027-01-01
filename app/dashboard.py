@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 
 from loker_pulse.config import get_settings
@@ -12,9 +14,19 @@ st.set_page_config(
     layout="wide",
 )
 
+
+@st.cache_resource(max_entries=16, show_spinner=False)
+def _init_schema_once(db_path_str: str) -> str:
+    with get_connection(db_path_str, read_only=False) as conn:
+        init_schema(conn)
+    return db_path_str
+
+
 settings = get_settings()
-with get_connection(settings.db_path, read_only=False) as _conn:
-    init_schema(_conn)
+_resolved_db = str(settings.db_path.resolve())
+if not Path(_resolved_db).exists():
+    _init_schema_once.clear()
+_init_schema_once(_resolved_db)
 
 page = st.navigation(
     [

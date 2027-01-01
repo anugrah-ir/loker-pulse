@@ -59,6 +59,9 @@ def test_dashboard_renders_all_tabs_with_seeded_data(
     assert len(at.tabs) == 5
     assert len(at.sidebar.multiselect) >= 5
 
+    at.session_state["overview_tabs"] = "Resume & ATS explorer"
+    at.run()
+    assert not at.exception
     at.text_input(key="explorer_search").input("Backend").run()
     assert not at.exception
     reset_pipeline_managers()
