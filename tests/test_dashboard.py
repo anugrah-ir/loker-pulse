@@ -231,6 +231,34 @@ def test_pipeline_page_shows_dead_letter_reset_button(
     reset_pipeline_managers()
 
 
+def test_pipeline_page_enforces_optional_admin_token(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When PIPELINE_ADMIN_TOKEN is set, mutation controls stay locked until unlocked."""
+    from loker_pulse.pipeline import reset_pipeline_managers
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "auth_ui.duckdb"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    monkeypatch.setenv("PIPELINE_ADMIN_TOKEN", "secret-pass-42")
+
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    at.switch_page("app_pages/pipeline.py").run(timeout=20)
+    assert not at.exception
+    assert len(at.form) == 0
+
+    at.text_input(key="pipeline_admin_token_input").set_value("wrong").run(timeout=20)
+    assert len(at.form) == 0
+    assert any("invalid" in err.value.lower() for err in at.error)
+
+    at.text_input(key="pipeline_admin_token_input").set_value("secret-pass-42").run(timeout=20)
+    assert not at.exception
+    assert len(at.form) >= 1
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -459,3 +459,11 @@ def test_skill_cooccurrence_runs_single_query_and_preserves_order(
     assert list(matrix.index) == list(matrix.columns)
     diag = [int(matrix.loc[s, s]) for s in matrix.index]
     assert diag == sorted(diag, reverse=True)
+
+
+def test_search_job_listings_escapes_sql_wildcards(populated_analytics_conn) -> None:
+    """Literal '%' and '_' in search text must not behave as SQL LIKE wildcards."""
+    from loker_pulse.analytics.queries import search_job_listings
+
+    assert search_job_listings(populated_analytics_conn, search_text="%").empty
+    assert search_job_listings(populated_analytics_conn, search_text="____").empty

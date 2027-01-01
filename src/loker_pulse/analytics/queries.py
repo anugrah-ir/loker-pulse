@@ -399,14 +399,17 @@ def search_job_listings(
     search_clause = ""
     cleaned_search = search_text.strip()
     if cleaned_search:
-        pattern = f"%{cleaned_search}%"
+        escaped = (
+            cleaned_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
         search_clause = """
             AND (
-                c.title ILIKE ?
-                OR c.company_normalized ILIKE ?
-                OR c.city_normalized ILIKE ?
-                OR c.description_clean ILIKE ?
-                OR array_to_string(COALESCE(e.ats_keywords, []), ' ') ILIKE ?
+                c.title ILIKE ? ESCAPE '\\'
+                OR c.company_normalized ILIKE ? ESCAPE '\\'
+                OR c.city_normalized ILIKE ? ESCAPE '\\'
+                OR c.description_clean ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.ats_keywords, []), ' ') ILIKE ? ESCAPE '\\'
             )
         """
         query_params.extend([pattern] * 5)

@@ -177,3 +177,30 @@ def test_scrape_indonesia_jobs_supports_progress_and_cancellation() -> None:
     assert progress_events[0][0] == 0
     assert progress_events[-1][0] == 1
     assert all(total == 2 for _, total, _ in progress_events)
+
+
+def test_sanitize_http_url_blocks_non_http_schemes() -> None:
+    """Only http/https URLs with a host should survive ingestion URL sanitization."""
+    from loker_pulse.ingestion.scraper import dataframe_to_raw_records, sanitize_http_url
+
+    assert sanitize_http_url("https://example.com/job/1") == "https://example.com/job/1"
+    assert sanitize_http_url("http://example.com/job/2") == "http://example.com/job/2"
+    assert sanitize_http_url("javascript:alert(1)") is None
+    assert sanitize_http_url("data:text/html,<script>") is None
+    assert sanitize_http_url("not-a-url") is None
+    assert sanitize_http_url(None) is None
+
+    df = pd.DataFrame(
+        [
+            {
+                "id": "bad-url-1",
+                "site": "indeed",
+                "job_url": "javascript:alert(1)",
+                "title": "Backend Engineer",
+                "company": "Acme",
+                "location": "Jakarta",
+            }
+        ]
+    )
+    recs = dataframe_to_raw_records(df, search_term="Backend")
+    assert recs[0]["url"] is None

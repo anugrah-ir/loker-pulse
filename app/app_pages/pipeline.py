@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -228,12 +229,20 @@ def _render_live_status_fragment() -> None:
     _render_status_panel(snap)
 
 
-def _start_or_warn(action: object) -> None:
+def _start_or_warn(action: object, *, clear_llm_keys: bool = False) -> None:
     try:
         action()  # type: ignore[operator]
+        if clear_llm_keys:
+            st.session_state["_clear_llm_api_keys"] = True
         st.rerun()
     except PipelineBusyError as exc:
         st.warning(str(exc), title="Pipeline busy")
+
+
+if st.session_state.pop("_clear_llm_api_keys", False):
+    for _key_name in ("all_llm_api_key", "extract_llm_api_key"):
+        if _key_name in st.session_state:
+            st.session_state[_key_name] = ""
 
 
 st.title("Data pipeline", icon=":material/sync:", anchor=False)
@@ -292,6 +301,29 @@ st.caption(
     f"Dead-letter: {stats['dead_letter_count']:,} · "
     f"Database: `{db_path}`"
 )
+
+admin_token = settings.pipeline_admin_token.strip()
+if admin_token:
+    entered_token = st.text_input(
+        "Pipeline admin passcode",
+        type="password",
+        help="Required to unlock pipeline controls when PIPELINE_ADMIN_TOKEN is configured.",
+        key="pipeline_admin_token_input",
+    )
+    if not entered_token:
+        st.info(
+            "Pipeline controls are locked. Enter the configured admin passcode to run operations.",
+            title="Admin passcode required",
+            icon=":material/lock:",
+        )
+        st.stop()
+    if not hmac.compare_digest(entered_token, admin_token):
+        st.error(
+            "Invalid admin passcode. Please try again.",
+            title="Access denied",
+            icon=":material/error:",
+        )
+        st.stop()
 
 if stats["failed_extraction_count"] > 0 or stats["dead_letter_count"] > 0:
     if st.button(
@@ -430,7 +462,8 @@ with tab_all:
                     max_workers=int(all_max_workers),
                     include_non_swe=bool(all_include_non_swe),
                     settings=all_runtime_settings,
-                )
+                ),
+                clear_llm_keys=True,
             )
 
 with tab_scrape:
@@ -594,7 +627,8 @@ with tab_extract:
                 retry_failed=bool(extract_retry_failed),
                 include_non_swe=bool(extract_include_non_swe),
                 settings=extract_runtime_settings,
-            )
+            ),
+            clear_llm_keys=True,
         )
 
 with tab_demo:

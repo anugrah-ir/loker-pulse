@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import duckdb
 import pandas as pd
@@ -19,6 +20,19 @@ from tenacity import Retrying, stop_after_attempt, wait_exponential
 from loker_pulse.config import get_settings
 from loker_pulse.db import compute_job_uid, upsert_raw_jobs
 from loker_pulse.ingestion.queries import DEFAULT_QUERIES, DEFAULT_SITES
+
+
+def sanitize_http_url(url: str | None) -> str | None:
+    """Allow only http/https URLs with a non-empty host; discard unsafe or invalid schemes."""
+    if not url:
+        return None
+    cleaned = str(url).strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return cleaned
 
 
 def _clean_nullable(value: Any) -> Any:
@@ -109,7 +123,7 @@ def dataframe_to_raw_records(
         source = _to_optional_str(row.get("site")) or fallback_site or "unknown"
         source = source.lower()
         source_job_id = _to_optional_str(row.get("id"))
-        url = _to_optional_str(row.get("job_url"))
+        url = sanitize_http_url(_to_optional_str(row.get("job_url")))
         title = _to_optional_str(row.get("title")) or "Untitled Role"
         company = _to_optional_str(row.get("company"))
         location = _to_optional_str(row.get("location"))

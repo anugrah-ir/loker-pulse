@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     llm_request_delay_sec: float = Field(default=4.0, ge=0)
     llm_max_concurrency: int = Field(default=1, ge=1, le=16)
     llm_max_extract_attempts: int = Field(default=3, ge=1, le=10)
+    pipeline_admin_token: str = ""
 
     @field_validator("llm_provider", mode="before")
     @classmethod

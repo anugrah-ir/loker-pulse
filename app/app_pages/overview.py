@@ -24,6 +24,7 @@ from loker_pulse.analytics.queries import (
 )
 from loker_pulse.config import get_settings
 from loker_pulse.db import get_connection
+from loker_pulse.ingestion.scraper import sanitize_http_url
 from loker_pulse.pipeline import PipelineBusyError, get_pipeline_manager
 
 
@@ -667,6 +668,9 @@ if tab5.open:
             )
             table_df["ATS keywords"] = table_df["ats_keywords"].apply(
                 lambda vals: ", ".join(vals) if isinstance(vals, (list, tuple)) else ""
+            )
+            table_df["url"] = table_df["url"].apply(
+                lambda val: sanitize_http_url(val) if pd.notna(val) else None
             )
             display_cols = [
                 "title",
