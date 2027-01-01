@@ -15,6 +15,7 @@ from loker_pulse.extraction.extractor import (
     MissingAPIKeyError,
     extract_pending_jobs,
 )
+from loker_pulse.ingestion.local_portals import ingest_local_portal_file
 from loker_pulse.ingestion.scraper import scrape_indonesia_jobs
 from loker_pulse.processing.deduplicator import run_clean_pipeline
 from loker_pulse.seed import seed_demo_data
@@ -294,6 +295,38 @@ def seed_demo_cmd(
     typer.echo(
         f"Seeded {result['seeded_count']} synthetic jobs into {target} "
         f"(raw_inserted={result['raw_inserted']}, raw_skipped={result['raw_skipped']})"
+    )
+
+
+@app.command("import-portal")
+def import_portal_cmd(
+    portal: Annotated[
+        str,
+        typer.Option("--portal", help="Local portal name: glints, kalibrr, or dealls."),
+    ],
+    file: Annotated[
+        Path,
+        typer.Option("--file", exists=True, dir_okay=False, help="Path to exported JSON listings."),
+    ],
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Override DuckDB database path."),
+    ] = None,
+) -> None:
+    """Import exported Glints, Kalibrr, or Dealls JSON job listings into raw_jobs."""
+    target = _resolve_db_path(db_path)
+    with get_connection(target) as conn:
+        init_schema(conn)
+        try:
+            summary = ingest_local_portal_file(conn, portal=portal, json_path=file)
+        except ValueError as exc:
+            typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from None
+    typer.echo(
+        f"Imported {portal}: "
+        f"fetched={summary['fetched']}, "
+        f"inserted={summary['inserted']}, "
+        f"skipped={summary['skipped']}"
     )
 
 
