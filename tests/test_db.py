@@ -447,3 +447,27 @@ def test_init_schema_migrates_legacy_tables() -> None:
         assert "is_swe_relevant" in clean_cols
         assert "prompt_version" in ext_cols
         assert "content_hash" in ext_cols
+
+
+def test_get_connection_retries_transient_lock_errors(monkeypatch, tmp_path: Path) -> None:
+    """get_connection should retry brief DuckDB file-lock errors before succeeding."""
+    import duckdb
+
+    from loker_pulse.db import get_connection
+
+    attempts = {"count": 0}
+    real_connect = duckdb.connect
+    db_file = tmp_path / "retry.duckdb"
+
+    def flaky_connect(*args, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise duckdb.IOException("Could not set lock on file: used by another process")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr("loker_pulse.db.duckdb.connect", flaky_connect)
+    monkeypatch.setattr("loker_pulse.db.time.sleep", lambda _: None)
+
+    with get_connection(db_file) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert attempts["count"] == 2

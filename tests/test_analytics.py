@@ -436,3 +436,26 @@ def test_exclude_other_roles_filters_non_swe_and_other_category() -> None:
         swe_opts = get_filter_options(conn, exclude_other_roles=True)
         assert "Other" not in swe_opts["role_category"]
         assert "Backend" in swe_opts["role_category"]
+
+
+def test_skill_cooccurrence_runs_single_query_and_preserves_order(
+    populated_analytics_conn,
+) -> None:
+    """get_skill_cooccurrence should execute one SQL query and order skills by frequency."""
+    from loker_pulse.analytics.queries import get_skill_cooccurrence
+
+    class CountingConn:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.calls = 0
+
+        def execute(self, *args, **kwargs):
+            self.calls += 1
+            return self._inner.execute(*args, **kwargs)
+
+    spy = CountingConn(populated_analytics_conn)
+    matrix = get_skill_cooccurrence(spy, top_n=5)  # type: ignore[arg-type]
+    assert spy.calls == 1
+    assert list(matrix.index) == list(matrix.columns)
+    diag = [int(matrix.loc[s, s]) for s in matrix.index]
+    assert diag == sorted(diag, reverse=True)

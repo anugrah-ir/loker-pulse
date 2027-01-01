@@ -311,29 +311,12 @@ def get_skill_cooccurrence(
     if pair_df.empty:
         return pd.DataFrame()
 
-    # Preserve frequency order from top_skills
-    order_sql = f"""
-        WITH filtered AS (
-            SELECT c.job_uid, ({concat_expr}) AS all_skills
-            FROM clean_jobs c
-            INNER JOIN extracted_jobs e ON c.job_uid = e.job_uid
-            WHERE {where_sql}
-        ),
-        job_skills AS (
-            SELECT DISTINCT job_uid, UNNEST(all_skills) AS skill
-            FROM filtered
-            WHERE all_skills IS NOT NULL
-        )
-        SELECT skill
-        FROM job_skills
-        WHERE skill IS NOT NULL AND TRIM(skill) != ''
-        GROUP BY skill
-        ORDER BY COUNT(*) DESC, skill ASC
-        LIMIT ?
-    """
-    ordered_skills = [
-        row[0] for row in conn.execute(order_sql, [*params, top_n]).fetchall()
-    ]
+    # Preserve frequency order from the diagonal (skill_a == skill_b), avoiding a second scan.
+    diag_df = pair_df[pair_df["skill_a"] == pair_df["skill_b"]].sort_values(
+        by=["co_count", "skill_a"],
+        ascending=[False, True],
+    )
+    ordered_skills = diag_df["skill_a"].tolist()
     matrix = (
         pair_df.pivot(index="skill_a", columns="skill_b", values="co_count")
         .reindex(index=ordered_skills, columns=ordered_skills, fill_value=0)

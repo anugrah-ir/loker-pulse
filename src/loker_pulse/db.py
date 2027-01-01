@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import pandas as pd
 
 from loker_pulse.config import get_settings
 
@@ -159,19 +161,43 @@ def compute_job_uid(
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _is_lock_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "lock" in msg or "used by another process" in msg or "conflicting" in msg
+
+
 @contextmanager
 def get_connection(
     db_path: str | Path | None = None,
     *,
     read_only: bool = False,
+    lock_retries: int = 3,
+    lock_retry_delay_sec: float = 0.2,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Yield an open DuckDB connection and ensure it is closed cleanly."""
+    """Yield an open DuckDB connection, retrying brief file-lock conflicts."""
     target = get_settings().db_path if db_path is None else db_path
     target_str = str(target)
     if target_str != ":memory:" and not read_only:
         Path(target_str).parent.mkdir(parents=True, exist_ok=True)
 
-    conn = duckdb.connect(database=target_str, read_only=read_only)
+    attempts = max(1, lock_retries)
+    conn: duckdb.DuckDBPyConnection | None = None
+    for attempt in range(attempts):
+        try:
+            conn = duckdb.connect(database=target_str, read_only=read_only)
+            break
+        except duckdb.IOException as exc:
+            if target_str == ":memory:" or not _is_lock_error(exc):
+                raise
+            if attempt + 1 >= attempts:
+                raise duckdb.IOException(
+                    f"DuckDB database '{target_str}' is locked by another process "
+                    "(for example, the CLI and web app running at the same time). "
+                    f"Stop the other process and retry. Original error: {exc}"
+                ) from exc
+            time.sleep(lock_retry_delay_sec * (2**attempt))
+
+    assert conn is not None
     try:
         yield conn
     finally:
@@ -297,28 +323,96 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     }
 
 
-def _extract_rows(
-    records: Sequence[Mapping[str, Any]],
-    columns: tuple[str, ...],
-    defaults: Mapping[str, Any] | None = None,
-) -> list[tuple[Any, ...]]:
-    """Map record dicts into ordered parameter tuples matching the given column list."""
-    default_map = defaults or {}
-    return [
-        tuple(record.get(col, default_map.get(col)) for col in columns)
-        for record in records
-    ]
+_RAW_COLUMN_TYPES: dict[str, str] = {
+    "job_uid": "VARCHAR",
+    "source": "VARCHAR",
+    "source_job_id": "VARCHAR",
+    "search_term": "VARCHAR",
+    "url": "VARCHAR",
+    "title": "VARCHAR",
+    "company": "VARCHAR",
+    "location": "VARCHAR",
+    "salary_raw": "VARCHAR",
+    "min_amount": "DOUBLE",
+    "max_amount": "DOUBLE",
+    "currency": "VARCHAR",
+    "interval": "VARCHAR",
+    "posted_at": "DATE",
+    "description_raw": "VARCHAR",
+}
+
+_CLEAN_COLUMN_TYPES: dict[str, str] = {
+    "job_uid": "VARCHAR",
+    "source": "VARCHAR",
+    "url": "VARCHAR",
+    "title": "VARCHAR",
+    "company_normalized": "VARCHAR",
+    "city_normalized": "VARCHAR",
+    "salary_min_idr_mo": "BIGINT",
+    "salary_max_idr_mo": "BIGINT",
+    "posted_at": "DATE",
+    "description_clean": "VARCHAR",
+    "is_duplicate": "BOOLEAN",
+    "is_swe_relevant": "BOOLEAN",
+}
+
+_EXTRACTED_COLUMN_TYPES: dict[str, str] = {
+    "job_uid": "VARCHAR",
+    "role_category": "VARCHAR",
+    "seniority": "VARCHAR",
+    "min_years_exp": "INTEGER",
+    "work_mode": "VARCHAR",
+    "programming_languages": "VARCHAR[]",
+    "frameworks_libraries": "VARCHAR[]",
+    "databases": "VARCHAR[]",
+    "cloud_devops_tools": "VARCHAR[]",
+    "architecture_concepts": "VARCHAR[]",
+    "ai_dev_tools": "VARCHAR[]",
+    "soft_skills": "VARCHAR[]",
+    "ats_keywords": "VARCHAR[]",
+    "english_proficiency": "VARCHAR",
+    "degree_required": "BOOLEAN",
+    "llm_model": "VARCHAR",
+    "prompt_version": "VARCHAR",
+    "content_hash": "VARCHAR",
+}
 
 
-def _build_upsert_sql(
+def _bulk_insert_with_conflict(
+    conn: duckdb.DuckDBPyConnection,
     table: str,
     columns: tuple[str, ...],
+    column_types: Mapping[str, str],
+    records: Sequence[Mapping[str, Any]],
     *,
     conflict_action: str,
-) -> str:
+    defaults: Mapping[str, Any] | None = None,
+) -> None:
+    """Register records as a temporary DataFrame view and bulk-upsert into DuckDB."""
+    default_map = defaults or {}
+    payload = {
+        col: [record.get(col, default_map.get(col)) for record in records]
+        for col in columns
+    }
+    df = pd.DataFrame(payload)
+    view_name = f"_loker_bulk_{table}"
     col_list = ", ".join(columns)
-    placeholders = ", ".join(["?"] * len(columns))
-    return f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) {conflict_action}"
+    select_exprs = ", ".join(
+        f'CAST("{col}" AS {column_types[col]}) AS "{col}"' for col in columns
+    )
+    cur = conn.cursor()
+    try:
+        cur.register(view_name, df)
+        try:
+            cur.execute(
+                f"INSERT INTO {table} ({col_list}) "
+                f"SELECT {select_exprs} FROM {view_name} "
+                f"{conflict_action}"
+            )
+        finally:
+            cur.unregister(view_name)
+    finally:
+        cur.close()
 
 
 def upsert_raw_jobs(
@@ -364,9 +458,14 @@ def upsert_raw_jobs(
             OR (NULLIF(TRIM(raw_jobs.location), '') IS NULL
                 AND NULLIF(TRIM(EXCLUDED.location), '') IS NOT NULL)
     """
-    sql = _build_upsert_sql("raw_jobs", _RAW_COLUMNS, conflict_action=conflict_action)
-    rows = _extract_rows(records, _RAW_COLUMNS)
-    conn.executemany(sql, rows)
+    _bulk_insert_with_conflict(
+        conn,
+        "raw_jobs",
+        _RAW_COLUMNS,
+        _RAW_COLUMN_TYPES,
+        records,
+        conflict_action=conflict_action,
+    )
     after_count = conn.execute("SELECT COUNT(*) FROM raw_jobs").fetchone()[0]
 
     inserted = after_count - before_count
@@ -378,6 +477,7 @@ def _upsert_updating_rows(
     conn: duckdb.DuckDBPyConnection,
     table: str,
     columns: tuple[str, ...],
+    column_types: Mapping[str, str],
     timestamp_col: str,
     records: Sequence[Mapping[str, Any]],
     defaults: Mapping[str, Any] | None = None,
@@ -389,16 +489,19 @@ def _upsert_updating_rows(
     update_assignments = ", ".join(
         f"{col} = EXCLUDED.{col}" for col in columns if col != "job_uid"
     )
-    sql = _build_upsert_sql(
+    conflict_action = (
+        f"ON CONFLICT (job_uid) DO UPDATE SET {update_assignments}, "
+        f"{timestamp_col} = now()::TIMESTAMP"
+    )
+    _bulk_insert_with_conflict(
+        conn,
         table,
         columns,
-        conflict_action=(
-            f"ON CONFLICT (job_uid) DO UPDATE SET {update_assignments}, "
-            f"{timestamp_col} = now()::TIMESTAMP"
-        ),
+        column_types,
+        records,
+        conflict_action=conflict_action,
+        defaults=defaults,
     )
-    rows = _extract_rows(records, columns, defaults=defaults)
-    conn.executemany(sql, rows)
     return len(records)
 
 
@@ -411,6 +514,7 @@ def upsert_clean_jobs(
         conn,
         "clean_jobs",
         _CLEAN_COLUMNS,
+        _CLEAN_COLUMN_TYPES,
         "cleaned_at",
         records,
         defaults={"is_duplicate": False, "is_swe_relevant": True},
@@ -438,6 +542,7 @@ def upsert_extracted_jobs(
         conn,
         "extracted_jobs",
         _EXTRACTED_COLUMNS,
+        _EXTRACTED_COLUMN_TYPES,
         "extracted_at",
         records,
         defaults=defaults,
