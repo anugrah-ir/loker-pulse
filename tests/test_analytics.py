@@ -467,3 +467,39 @@ def test_search_job_listings_escapes_sql_wildcards(populated_analytics_conn) -> 
 
     assert search_job_listings(populated_analytics_conn, search_text="%").empty
     assert search_job_listings(populated_analytics_conn, search_text="____").empty
+
+
+def test_search_job_listings_searches_all_skill_columns_and_date_salary_filters(
+    populated_analytics_conn,
+) -> None:
+    """Explorer search should match tech-stack arrays and honor salary/date filters."""
+    from loker_pulse.analytics.queries import (
+        MarketFilters,
+        get_date_bounds,
+        search_job_listings,
+    )
+
+    # 'Tailwind CSS' is only in frameworks_libraries (not in ats_keywords of j4!)
+    fw_hits = search_job_listings(populated_analytics_conn, search_text="Tailwind CSS")
+    assert len(fw_hits) == 1
+    assert fw_hits.iloc[0]["title"] == "Frontend Engineer"
+    assert "job_uid" in fw_hits.columns
+    assert "description_clean" in fw_hits.columns
+    assert "frameworks_libraries" in fw_hits.columns
+
+    # Salary-only excludes j4 (which has NULL salary)
+    sal_only = search_job_listings(
+        populated_analytics_conn,
+        filters=MarketFilters(salary_only=True),
+    )
+    assert len(sal_only) == 3
+
+    # Date bounds & date filter
+    min_d, max_d = get_date_bounds(populated_analytics_conn)
+    assert min_d == date(2026, 12, 10)
+    assert max_d == date(2026, 12, 13)
+    recent = search_job_listings(
+        populated_analytics_conn,
+        filters=MarketFilters(posted_after=date(2026, 12, 12)),
+    )
+    assert len(recent) == 2

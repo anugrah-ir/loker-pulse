@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Final
 
 import duckdb
@@ -60,6 +61,9 @@ class MarketFilters:
     cities: Sequence[str] | None = None
     sources: Sequence[str] | None = None
     exclude_other_roles: bool = False
+    salary_only: bool = False
+    posted_after: date | None = None
+    posted_before: date | None = None
 
 
 def _build_where_clause(filters: MarketFilters | None) -> tuple[str, list[Any]]:
@@ -70,6 +74,16 @@ def _build_where_clause(filters: MarketFilters | None) -> tuple[str, list[Any]]:
         if filters.exclude_other_roles:
             clauses.append("COALESCE(c.is_swe_relevant, TRUE) = TRUE")
             clauses.append("COALESCE(e.role_category, '') != 'Other'")
+        if filters.salary_only:
+            clauses.append(
+                "(c.salary_min_idr_mo IS NOT NULL OR c.salary_max_idr_mo IS NOT NULL)"
+            )
+        if filters.posted_after is not None:
+            clauses.append("c.posted_at >= ?")
+            params.append(filters.posted_after)
+        if filters.posted_before is not None:
+            clauses.append("c.posted_at <= ?")
+            params.append(filters.posted_before)
         filter_specs: tuple[tuple[str, Sequence[str] | None], ...] = (
             ("e.role_category", filters.role_categories),
             ("e.seniority", filters.seniorities),
@@ -140,6 +154,21 @@ def get_filter_options(
         key: [row[0] for row in conn.execute(sql).fetchall()]
         for key, sql in queries.items()
     }
+
+
+def get_date_bounds(conn: duckdb.DuckDBPyConnection) -> tuple[date | None, date | None]:
+    """Return earliest and latest non-null posted_at dates among unique clean jobs."""
+    row = conn.execute(
+        """
+        SELECT MIN(posted_at), MAX(posted_at)
+        FROM clean_jobs
+        WHERE COALESCE(is_duplicate, FALSE) = FALSE
+          AND posted_at IS NOT NULL
+        """
+    ).fetchone()
+    if not row:
+        return (None, None)
+    return (row[0], row[1])
 
 
 def get_summary_kpis(
@@ -409,25 +438,42 @@ def search_job_listings(
                 OR c.company_normalized ILIKE ? ESCAPE '\\'
                 OR c.city_normalized ILIKE ? ESCAPE '\\'
                 OR c.description_clean ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.programming_languages, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.frameworks_libraries, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.databases, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.cloud_devops_tools, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.architecture_concepts, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.ai_dev_tools, []), ' ') ILIKE ? ESCAPE '\\'
+                OR array_to_string(COALESCE(e.soft_skills, []), ' ') ILIKE ? ESCAPE '\\'
                 OR array_to_string(COALESCE(e.ats_keywords, []), ' ') ILIKE ? ESCAPE '\\'
             )
         """
-        query_params.extend([pattern] * 5)
+        query_params.extend([pattern] * 12)
 
     sql = f"""
         SELECT
+            c.job_uid,
             c.title,
             c.company_normalized AS company,
             c.city_normalized AS city,
             c.source,
             COALESCE(e.role_category, 'Unspecified') AS role_category,
             COALESCE(e.seniority, 'Unspecified') AS seniority,
+            e.min_years_exp,
             COALESCE(e.work_mode, 'Unspecified') AS work_mode,
             c.salary_min_idr_mo,
             c.salary_max_idr_mo,
             COALESCE(e.english_proficiency, 'Not Mentioned') AS english_proficiency,
+            e.degree_required,
             c.posted_at,
             c.url,
+            c.description_clean,
+            e.programming_languages,
+            e.frameworks_libraries,
+            e.databases,
+            e.cloud_devops_tools,
+            e.architecture_concepts,
+            e.ai_dev_tools,
             e.ats_keywords,
             e.soft_skills
         FROM clean_jobs c

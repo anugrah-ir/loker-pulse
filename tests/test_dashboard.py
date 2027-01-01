@@ -259,6 +259,33 @@ def test_pipeline_page_enforces_optional_admin_token(
     reset_pipeline_managers()
 
 
+def test_pipeline_page_llm_override_updates_model_live_outside_form(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Switching LLM provider outside forms should update default model immediately."""
+    from loker_pulse.pipeline import reset_pipeline_managers
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "llm_override_ui.duckdb"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash-lite")
+
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    at.switch_page("app_pages/pipeline.py").run(timeout=20)
+    assert not at.exception
+
+    assert at.selectbox(key="llm_override_provider").value == "gemini"
+    assert at.text_input(key="llm_override_model").value == "gemini-3.5-flash-lite"
+
+    at.selectbox(key="llm_override_provider").select("openai").run(timeout=20)
+    assert not at.exception
+    assert at.text_input(key="llm_override_model").value == "gpt-4o-mini"
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

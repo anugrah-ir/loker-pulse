@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -14,6 +16,7 @@ import streamlit as st
 from loker_pulse.analytics.queries import (
     MarketFilters,
     get_categorical_distribution,
+    get_date_bounds,
     get_filter_options,
     get_salary_benchmarks,
     get_salary_samples,
@@ -120,6 +123,16 @@ def _load_salary_data(
 
 
 @st.cache_data(ttl=60, max_entries=64, show_spinner=False)
+def _load_date_bounds(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+) -> tuple[date | None, date | None]:
+    with _open_read_conn(db_path_str) as conn:
+        return get_date_bounds(conn)
+
+
+@st.cache_data(ttl=60, max_entries=64, show_spinner=False)
 def _load_job_listings(
     db_path_str: str,
     data_version: int,
@@ -130,6 +143,83 @@ def _load_job_listings(
 ) -> pd.DataFrame:
     with _open_read_conn(db_path_str) as conn:
         return search_job_listings(conn, search_text=search_text, filters=filters, limit=limit)
+
+
+def _format_skill_list(vals: object) -> str:
+    if isinstance(vals, (list, tuple)):
+        return ", ".join(str(v) for v in vals if v)
+    try:
+        if hasattr(vals, "tolist"):
+            return ", ".join(str(v) for v in vals.tolist() if v)
+    except Exception:
+        pass
+    return ""
+
+
+def _to_parquet_bytes(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    df.to_parquet(buf, index=False)
+    return buf.getvalue()
+
+
+@st.dialog("Job posting details", width="large")
+def _show_job_detail_dialog(row: pd.Series) -> None:
+    st.subheader(str(row.get("title") or "Untitled role"), anchor=False)
+    company = row.get("company") or "Unspecified"
+    city = row.get("city") or "Other"
+    source = str(row.get("source") or "unknown").capitalize()
+    st.caption(f"{company} · {city} · Source: {source} · Posted: {row.get('posted_at') or 'N/A'}")
+
+    sal_text = (
+        f"{_format_idr(row['salary_min_idr_mo'])} – {_format_idr(row['salary_max_idr_mo'])}"
+        if pd.notna(row.get("salary_min_idr_mo")) or pd.notna(row.get("salary_max_idr_mo"))
+        else "Not disclosed"
+    )
+    min_exp = row.get("min_years_exp")
+    exp_text = f"{int(min_exp)}+ years" if pd.notna(min_exp) else "Not specified"
+    deg_val = row.get("degree_required")
+    deg_text = "Required" if bool(deg_val) and pd.notna(deg_val) else "Not required / unspecified"
+
+    st.table(
+        {
+            "Role category": str(row.get("role_category") or "Unspecified"),
+            "Seniority": str(row.get("seniority") or "Unspecified"),
+            "Work mode": str(row.get("work_mode") or "Unspecified"),
+            "Salary (IDR/mo)": sal_text,
+            "Experience": exp_text,
+            "English": str(row.get("english_proficiency") or "Not Mentioned"),
+            "Degree": deg_text,
+        },
+        border="horizontal",
+        width="content",
+    )
+
+    skill_groups = [
+        ("Languages", _format_skill_list(row.get("programming_languages"))),
+        ("Frameworks & libraries", _format_skill_list(row.get("frameworks_libraries"))),
+        ("Databases", _format_skill_list(row.get("databases"))),
+        ("Cloud & DevOps", _format_skill_list(row.get("cloud_devops_tools"))),
+        ("Architecture", _format_skill_list(row.get("architecture_concepts"))),
+        ("AI dev tools", _format_skill_list(row.get("ai_dev_tools"))),
+        ("Soft skills", _format_skill_list(row.get("soft_skills"))),
+        ("ATS keywords", _format_skill_list(row.get("ats_keywords"))),
+    ]
+    non_empty_skills = {k: v for k, v in skill_groups if v}
+    if non_empty_skills:
+        st.markdown("**Extracted skills & keywords**")
+        st.table(non_empty_skills, border="horizontal", width="content")
+
+    desc = str(row.get("description_clean") or "").strip()
+    st.markdown("**Cleaned description**")
+    st.text(desc if desc else "No description available.")
+
+    safe_url = sanitize_http_url(row.get("url") if pd.notna(row.get("url")) else None)
+    if safe_url:
+        st.link_button(
+            "Open original posting",
+            safe_url,
+            icon=":material/open_in_new:",
+        )
 
 
 def _format_idr(amount: int | float | None) -> str:
@@ -323,6 +413,26 @@ with st.sidebar:
         options["source"],
         key="filter_sources",
     )
+    salary_only = st.toggle(
+        "Disclosed salary only",
+        value=False,
+        key="filter_salary_only",
+    )
+    min_date, max_date = _load_date_bounds(*cache_token)
+    posted_after: date | None = None
+    posted_before: date | None = None
+    if min_date is not None and max_date is not None:
+        date_selection = st.date_input(
+            "Posted date range",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date,
+            key="filter_date_range",
+        )
+        if isinstance(date_selection, tuple) and len(date_selection) == 2:
+            posted_after, posted_before = date_selection
+        elif isinstance(date_selection, date):
+            posted_after = date_selection
     st.divider()
     st.page_link(
         "app_pages/pipeline.py",
@@ -346,6 +456,9 @@ filters = MarketFilters(
     cities=tuple(selected_cities) if selected_cities else None,
     sources=tuple(selected_sources) if selected_sources else None,
     exclude_other_roles=exclude_other_roles,
+    salary_only=salary_only,
+    posted_after=posted_after,
+    posted_before=posted_before,
 )
 
 kpis = _load_summary_kpis(*cache_token, filters=filters)
@@ -644,8 +757,8 @@ if tab5.open:
 
         st.subheader("Job postings explorer")
         search_query = st.text_input(
-            "Search postings by title, company, city, description, or ATS keyword",
-            placeholder="e.g., Go, Jakarta, Kubernetes, React...",
+            "Search postings across title, company, city, description, and all skills",
+            placeholder="e.g., Go, Jakarta, Tailwind CSS, Kubernetes, React...",
             key="explorer_search",
         )
         listings_df = _load_job_listings(
@@ -666,13 +779,49 @@ if tab5.open:
                 ),
                 axis=1,
             )
-            table_df["ATS keywords"] = table_df["ats_keywords"].apply(
-                lambda vals: ", ".join(vals) if isinstance(vals, (list, tuple)) else ""
-            )
+            table_df["ATS keywords"] = table_df["ats_keywords"].apply(_format_skill_list)
             table_df["url"] = table_df["url"].apply(
                 lambda val: sanitize_http_url(val) if pd.notna(val) else None
             )
+            table_df["details"] = ":material/visibility: View"
+
+            export_df = table_df[
+                [
+                    "title",
+                    "company",
+                    "city",
+                    "source",
+                    "role_category",
+                    "seniority",
+                    "work_mode",
+                    "salary_min_idr_mo",
+                    "salary_max_idr_mo",
+                    "english_proficiency",
+                    "posted_at",
+                    "ATS keywords",
+                    "url",
+                ]
+            ].copy()
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.download_button(
+                    "Download CSV",
+                    data=export_df.to_csv(index=False).encode("utf-8"),
+                    file_name="loker_pulse_jobs.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    key="explorer_download_csv",
+                )
+                st.download_button(
+                    "Download Parquet",
+                    data=_to_parquet_bytes(export_df),
+                    file_name="loker_pulse_jobs.parquet",
+                    mime="application/octet-stream",
+                    icon=":material/download:",
+                    key="explorer_download_parquet",
+                )
+
             display_cols = [
+                "details",
                 "title",
                 "company",
                 "city",
@@ -689,6 +838,12 @@ if tab5.open:
                 hide_index=True,
                 alt="Filtered Indonesian software engineering job postings",
                 column_config={
+                    "details": st.column_config.ButtonColumn(
+                        "Details",
+                        on_click=lambda: None,
+                        key="explorer_detail_action",
+                        width="small",
+                    ),
                     "title": "Job title",
                     "company": "Company",
                     "city": "City",
@@ -699,3 +854,8 @@ if tab5.open:
                     "url": st.column_config.LinkColumn("Posting", display_text="Open"),
                 },
             )
+            detail_click = st.session_state.get("explorer_detail_action")
+            if detail_click is not None:
+                row_idx = int(detail_click["row"])
+                if 0 <= row_idx < len(table_df):
+                    _show_job_detail_dialog(table_df.iloc[row_idx])

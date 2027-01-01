@@ -59,16 +59,32 @@ def _combine_queries(selected: list[str], custom_raw: str) -> list[str]:
     return combined
 
 
+_DEFAULT_MODEL_BY_PROVIDER: dict[str, str] = {
+    "gemini": "gemini-3.5-flash-lite",
+    "openai": "gpt-4o-mini",
+}
+
+
+def _sync_default_model_for_provider(base_settings: Settings) -> None:
+    provider = str(st.session_state.get("llm_override_provider", base_settings.llm_provider))
+    if provider == base_settings.llm_provider:
+        st.session_state["llm_override_model"] = base_settings.llm_model
+    else:
+        st.session_state["llm_override_model"] = _DEFAULT_MODEL_BY_PROVIDER.get(
+            provider, base_settings.llm_model
+        )
+
+
 def _render_llm_override_inputs(
     base_settings: Settings,
     *,
-    key_prefix: str,
     disabled: bool,
 ) -> Settings:
-    with st.expander("Optional LLM overrides (in-memory for this run only)"):
+    with st.expander("Optional LLM overrides (in-memory, shared across extraction tabs)"):
         st.caption(
-            "Leave blank to use the container environment or `.env` settings. "
-            "Values entered here are never written to disk or logged."
+            "Leave API key blank to use the container environment or `.env` settings. "
+            "Values entered here are never written to disk or logged, and keys are cleared "
+            "after launching a run."
         )
         col_prov, col_model = st.columns(2)
         with col_prov:
@@ -77,14 +93,16 @@ def _render_llm_override_inputs(
                 "LLM provider",
                 options=["gemini", "openai"],
                 index=default_idx,
-                key=f"{key_prefix}_provider",
+                key="llm_override_provider",
+                on_change=_sync_default_model_for_provider,
+                args=(base_settings,),
                 disabled=disabled,
             )
         with col_model:
             model_override = st.text_input(
                 "Model name",
                 value=base_settings.llm_model,
-                key=f"{key_prefix}_model",
+                key="llm_override_model",
                 disabled=disabled,
             )
         col_key, col_delay = st.columns(2)
@@ -93,7 +111,7 @@ def _render_llm_override_inputs(
                 "API key override",
                 type="password",
                 placeholder="Optional: overrides env API key for this run",
-                key=f"{key_prefix}_api_key",
+                key="llm_override_api_key",
                 disabled=disabled,
             )
         with col_delay:
@@ -103,7 +121,7 @@ def _render_llm_override_inputs(
                 max_value=60.0,
                 value=float(base_settings.llm_request_delay_sec),
                 step=0.5,
-                key=f"{key_prefix}_delay",
+                key="llm_override_delay",
                 disabled=disabled,
             )
 
@@ -240,7 +258,7 @@ def _start_or_warn(action: object, *, clear_llm_keys: bool = False) -> None:
 
 
 if st.session_state.pop("_clear_llm_api_keys", False):
-    for _key_name in ("all_llm_api_key", "extract_llm_api_key"):
+    for _key_name in ("llm_override_api_key", "all_llm_api_key", "extract_llm_api_key"):
         if _key_name in st.session_state:
             st.session_state[_key_name] = ""
 
@@ -343,6 +361,20 @@ else:
     _render_status_panel(snapshot)
 
 st.subheader("Run pipeline operations", anchor=False)
+runtime_llm_settings = _render_llm_override_inputs(settings, disabled=is_running)
+if has_configured_api_key(runtime_llm_settings) != api_ready or (
+    runtime_llm_settings.llm_provider != settings.llm_provider
+    or runtime_llm_settings.llm_model != settings.llm_model
+):
+    eff_badge = (
+        ":green-badge[:material/check_circle: Override API key active]"
+        if has_configured_api_key(runtime_llm_settings)
+        else ":orange-badge[:material/warning: API key missing for override]"
+    )
+    st.caption(
+        f"Active override: `{runtime_llm_settings.llm_provider}` / "
+        f"`{runtime_llm_settings.llm_model}` {eff_badge}"
+    )
 tab_all, tab_scrape, tab_clean, tab_extract, tab_demo = st.tabs(
     [
         "Full pipeline",
@@ -426,12 +458,7 @@ with tab_all:
             key="all_include_non_swe",
             disabled=is_running,
         )
-        all_runtime_settings = _render_llm_override_inputs(
-            settings,
-            key_prefix="all_llm",
-            disabled=is_running,
-        )
-        if not has_configured_api_key(all_runtime_settings):
+        if not has_configured_api_key(runtime_llm_settings):
             st.warning(
                 "No LLM API key is configured for the extract step. Set it in `.env`, "
                 "container environment variables, or the override section above.",
@@ -461,7 +488,7 @@ with tab_all:
                     batch_size=int(all_batch_size),
                     max_workers=int(all_max_workers),
                     include_non_swe=bool(all_include_non_swe),
-                    settings=all_runtime_settings,
+                    settings=runtime_llm_settings,
                 ),
                 clear_llm_keys=True,
             )
@@ -601,12 +628,7 @@ with tab_extract:
             key="extract_include_non_swe",
             disabled=is_running,
         )
-        extract_runtime_settings = _render_llm_override_inputs(
-            settings,
-            key_prefix="extract_llm",
-            disabled=is_running,
-        )
-        if not has_configured_api_key(extract_runtime_settings):
+        if not has_configured_api_key(runtime_llm_settings):
             st.warning(
                 "Configure an API key in `.env`, Docker environment variables, or the "
                 "override section above before starting extraction.",
@@ -626,7 +648,7 @@ with tab_extract:
                 max_workers=int(extract_max_workers),
                 retry_failed=bool(extract_retry_failed),
                 include_non_swe=bool(extract_include_non_swe),
-                settings=extract_runtime_settings,
+                settings=runtime_llm_settings,
             ),
             clear_llm_keys=True,
         )
