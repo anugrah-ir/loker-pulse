@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +87,19 @@ CREATE TABLE IF NOT EXISTS extraction_state (
     last_error VARCHAR,
     prompt_version VARCHAR,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+PIPELINE_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id VARCHAR PRIMARY KEY,
+    operation VARCHAR NOT NULL,
+    status VARCHAR NOT NULL,
+    started_at TIMESTAMP,
+    finished_at TIMESTAMP,
+    duration_sec DOUBLE,
+    summary_json VARCHAR,
+    error VARCHAR
 );
 """
 
@@ -210,6 +225,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(CLEAN_JOBS_DDL)
     conn.execute(EXTRACTED_JOBS_DDL)
     conn.execute(EXTRACTION_STATE_DDL)
+    conn.execute(PIPELINE_RUNS_DDL)
     conn.execute(
         "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS is_swe_relevant BOOLEAN DEFAULT TRUE"
     )
@@ -615,3 +631,62 @@ def reset_failed_extractions(
             list(statuses),
         )
     return int(count or 0)
+
+
+def record_pipeline_run(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    operation: str,
+    status: str,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+    summary: Mapping[str, Any] | None = None,
+    error: str | None = None,
+) -> None:
+    """Persist a completed, cancelled, or failed pipeline run summary to DuckDB."""
+    duration_sec: float | None = None
+    if started_at is not None and finished_at is not None:
+        duration_sec = max(0.0, (finished_at - started_at).total_seconds())
+    summary_json = json.dumps(dict(summary or {}), ensure_ascii=False, default=str)
+    conn.execute(
+        """
+        INSERT INTO pipeline_runs (
+            run_id, operation, status, started_at, finished_at, duration_sec, summary_json, error
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (run_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            finished_at = EXCLUDED.finished_at,
+            duration_sec = EXCLUDED.duration_sec,
+            summary_json = EXCLUDED.summary_json,
+            error = EXCLUDED.error
+        """,
+        [
+            run_id,
+            operation,
+            status,
+            started_at.replace(tzinfo=None) if started_at else None,
+            finished_at.replace(tzinfo=None) if finished_at else None,
+            duration_sec,
+            summary_json,
+            error[:1000] if error else None,
+        ],
+    )
+
+
+def get_recent_pipeline_runs(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    limit: int = 20,
+) -> pd.DataFrame:
+    """Return recent persisted pipeline runs ordered newest first."""
+    return conn.execute(
+        """
+        SELECT run_id, operation, status, started_at, finished_at, duration_sec, summary_json, error
+        FROM pipeline_runs
+        ORDER BY started_at DESC NULLS LAST, run_id DESC
+        LIMIT ?
+        """,
+        [max(1, limit)],
+    ).df()

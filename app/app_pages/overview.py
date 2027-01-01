@@ -18,9 +18,11 @@ from loker_pulse.analytics.queries import (
     get_categorical_distribution,
     get_date_bounds,
     get_filter_options,
+    get_market_trends,
     get_salary_benchmarks,
     get_salary_samples,
     get_skill_cooccurrence,
+    get_skill_trends,
     get_summary_kpis,
     get_top_skills,
     search_job_listings,
@@ -130,6 +132,28 @@ def _load_date_bounds(
 ) -> tuple[date | None, date | None]:
     with _open_read_conn(db_path_str) as conn:
         return get_date_bounds(conn)
+
+
+@st.cache_data(ttl=60, max_entries=32, show_spinner=False)
+def _load_trends(
+    db_path_str: str,
+    data_version: int,
+    mtime_ns: int,
+    bucket: str,
+    skill_column: str,
+    filters: MarketFilters,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    with _open_read_conn(db_path_str) as conn:
+        return (
+            get_market_trends(conn, filters=filters, bucket=bucket),
+            get_skill_trends(
+                conn,
+                skill_column=skill_column,
+                top_n=6,
+                filters=filters,
+                bucket=bucket,
+            ),
+        )
 
 
 @st.cache_data(ttl=60, max_entries=64, show_spinner=False)
@@ -480,13 +504,14 @@ if int(kpis["extracted_jobs"]) < int(kpis["total_jobs"]):
         icon=":material/info:",
     )
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     [
         "Market overview",
         "Tech stack demand",
         "Stack co-occurrence",
         "Salary benchmark",
         "Resume & ATS explorer",
+        "Market trends",
     ],
     on_change="rerun",
     key="overview_tabs",
@@ -859,3 +884,95 @@ if tab5.open:
                 row_idx = int(detail_click["row"])
                 if 0 <= row_idx < len(table_df):
                     _show_job_detail_dialog(table_df.iloc[row_idx])
+
+if tab6.open:
+    with tab6:
+        st.subheader("Market trends over time")
+        st.caption("Tracks posting volume, median salary, and top skills by posting date.")
+        ctrl_col1, ctrl_col2 = st.columns(2, vertical_alignment="bottom")
+        with ctrl_col1:
+            trend_bucket_label = st.segmented_control(
+                "Time bucket",
+                options=["Daily", "Weekly", "Monthly"],
+                default="Weekly",
+                key="trends_bucket",
+            )
+        bucket_val = {"Daily": "day", "Weekly": "week", "Monthly": "month"}.get(
+            trend_bucket_label or "Weekly",
+            "week",
+        )
+        with ctrl_col2:
+            trend_skill_map = {
+                "Programming languages": "programming_languages",
+                "Frameworks & libraries": "frameworks_libraries",
+                "Databases": "databases",
+                "Cloud & DevOps tools": "cloud_devops_tools",
+            }
+            trend_skill_label = st.selectbox(
+                "Skill category",
+                options=list(trend_skill_map.keys()),
+                key="trends_skill_col",
+            )
+        market_trend_df, skill_trend_df = _load_trends(
+            *cache_token,
+            bucket=bucket_val,
+            skill_column=trend_skill_map[trend_skill_label],
+            filters=filters,
+        )
+        if market_trend_df.empty:
+            st.info("No postings with dates match the current filters.")
+        else:
+            vol_col, sal_col = st.columns(2)
+            with vol_col:
+                vol_fig = px.bar(
+                    market_trend_df,
+                    x="period_start",
+                    y="job_count",
+                    labels={"period_start": "Period", "job_count": "Postings"},
+                    color_discrete_sequence=["#2563EB"],
+                    title="Posting volume",
+                )
+                vol_fig.update_layout(height=320, margin={"l": 10, "r": 10, "t": 40, "b": 10})
+                st.plotly_chart(
+                    vol_fig,
+                    alt="Number of job postings over time grouped by selected period",
+                )
+            with sal_col:
+                sal_trend_df = market_trend_df.dropna(subset=["median_salary_idr"])
+                if sal_trend_df.empty:
+                    st.caption("No disclosed salaries in the selected range.")
+                else:
+                    sal_fig = px.line(
+                        sal_trend_df,
+                        x="period_start",
+                        y="median_salary_idr",
+                        markers=True,
+                        labels={
+                            "period_start": "Period",
+                            "median_salary_idr": "Median salary (IDR/mo)",
+                        },
+                        title="Median monthly salary (IDR)",
+                    )
+                    sal_fig.update_layout(height=320, margin={"l": 10, "r": 10, "t": 40, "b": 10})
+                    st.plotly_chart(
+                        sal_fig,
+                        alt="Median monthly IDR salary trend across selected posting periods",
+                    )
+
+            st.subheader(f"Top {trend_skill_label.lower()} over time")
+            if skill_trend_df.empty:
+                st.caption("No extracted skills available for trend plotting.")
+            else:
+                sk_fig = px.line(
+                    skill_trend_df,
+                    x="period_start",
+                    y="job_count",
+                    color="skill",
+                    markers=True,
+                    labels={"period_start": "Period", "job_count": "Postings", "skill": "Skill"},
+                )
+                sk_fig.update_layout(height=360, margin={"l": 10, "r": 10, "t": 10, "b": 10})
+                st.plotly_chart(
+                    sk_fig,
+                    alt=f"Posting counts over time for top {trend_skill_label.lower()}",
+                )

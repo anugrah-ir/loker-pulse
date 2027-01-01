@@ -484,3 +484,97 @@ def search_job_listings(
         LIMIT ?
     """
     return conn.execute(sql, [*query_params, limit]).df()
+
+
+_ALLOWED_TREND_BUCKETS: Final[frozenset[str]] = frozenset({"day", "week", "month"})
+
+
+def get_market_trends(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    filters: MarketFilters | None = None,
+    bucket: str = "week",
+) -> pd.DataFrame:
+    """Aggregate posting volume, median salary, and remote/hybrid share by posted_at period."""
+    if bucket not in _ALLOWED_TREND_BUCKETS:
+        raise ValueError(f"Unsupported trend bucket: {bucket}")
+
+    where_sql, params = _build_where_clause(filters)
+    sql = f"""
+        SELECT
+            DATE_TRUNC('{bucket}', c.posted_at)::DATE AS period_start,
+            COUNT(*) AS job_count,
+            COUNT(CASE
+                WHEN c.salary_min_idr_mo IS NOT NULL OR c.salary_max_idr_mo IS NOT NULL
+                THEN 1
+            END) AS salary_sample_count,
+            MEDIAN(
+                CASE
+                    WHEN c.salary_min_idr_mo IS NOT NULL OR c.salary_max_idr_mo IS NOT NULL
+                    THEN {_SALARY_MIDPOINT_EXPR}
+                END
+            ) AS median_salary_idr,
+            100.0 * COUNT(CASE WHEN e.work_mode IN ('Remote', 'Hybrid') THEN 1 END)
+                / NULLIF(COUNT(CASE
+                    WHEN e.work_mode IN ('Onsite', 'Hybrid', 'Remote')
+                    THEN 1
+                END), 0) AS remote_hybrid_pct
+        FROM clean_jobs c
+        LEFT JOIN extracted_jobs e ON c.job_uid = e.job_uid
+        WHERE {where_sql}
+          AND c.posted_at IS NOT NULL
+        GROUP BY 1
+        ORDER BY 1 ASC
+    """
+    return conn.execute(sql, params).df()
+
+
+def get_skill_trends(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    skill_column: str = "programming_languages",
+    top_n: int = 6,
+    filters: MarketFilters | None = None,
+    bucket: str = "week",
+) -> pd.DataFrame:
+    """Track posting counts of the top N skills across posted_at periods."""
+    if skill_column not in ALLOWED_SKILL_COLUMNS:
+        raise ValueError(f"Unsupported skill column: {skill_column}")
+    if bucket not in _ALLOWED_TREND_BUCKETS:
+        raise ValueError(f"Unsupported trend bucket: {bucket}")
+
+    where_sql, params = _build_where_clause(filters)
+    sql = f"""
+        WITH filtered AS (
+            SELECT
+                c.job_uid,
+                DATE_TRUNC('{bucket}', c.posted_at)::DATE AS period_start,
+                e.{skill_column} AS skills
+            FROM clean_jobs c
+            INNER JOIN extracted_jobs e ON c.job_uid = e.job_uid
+            WHERE {where_sql}
+              AND c.posted_at IS NOT NULL
+        ),
+        exploded AS (
+            SELECT DISTINCT job_uid, period_start, UNNEST(skills) AS skill
+            FROM filtered
+            WHERE skills IS NOT NULL
+        ),
+        top_skills AS (
+            SELECT skill
+            FROM exploded
+            WHERE skill IS NOT NULL AND TRIM(skill) != ''
+            GROUP BY skill
+            ORDER BY COUNT(*) DESC, skill ASC
+            LIMIT ?
+        )
+        SELECT
+            e.period_start,
+            e.skill,
+            COUNT(*) AS job_count
+        FROM exploded e
+        INNER JOIN top_skills t ON e.skill = t.skill
+        GROUP BY 1, 2
+        ORDER BY 1 ASC, 2 ASC
+    """
+    return conn.execute(sql, [*params, top_n]).df()

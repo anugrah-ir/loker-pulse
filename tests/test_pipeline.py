@@ -232,3 +232,21 @@ def test_pipeline_manager_extract_forwards_options(
     assert captured["max_workers"] == 3
     assert captured["retry_failed"] is True
     assert captured["include_non_swe"] is True
+
+
+def test_pipeline_manager_persists_run_history_to_duckdb(tmp_path: Path) -> None:
+    """Completed pipeline runs should be persisted in the pipeline_runs table."""
+    from loker_pulse.db import get_connection, get_recent_pipeline_runs
+    from loker_pulse.pipeline import PipelineManager
+
+    db_file = tmp_path / "history.duckdb"
+    manager = PipelineManager(db_file)
+    manager.start_seed_demo(count=15, random_seed=7)
+    snap = manager.wait(timeout=10.0)
+    assert snap.status == "completed"
+
+    with get_connection(db_file, read_only=True) as conn:
+        runs = get_recent_pipeline_runs(conn, limit=10)
+    assert len(runs) == 1
+    assert runs.iloc[0]["operation"] == "seed_demo"
+    assert runs.iloc[0]["status"] == "completed"

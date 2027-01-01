@@ -471,3 +471,36 @@ def test_get_connection_retries_transient_lock_errors(monkeypatch, tmp_path: Pat
     with get_connection(db_file) as conn:
         assert conn.execute("SELECT 1").fetchone() == (1,)
     assert attempts["count"] == 2
+
+
+def test_pipeline_runs_persists_and_lists_recent_history() -> None:
+    """record_pipeline_run should persist summaries that survive across connections."""
+    from datetime import UTC, datetime
+
+    from loker_pulse.db import (
+        get_connection,
+        get_recent_pipeline_runs,
+        init_db,
+        record_pipeline_run,
+    )
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        started = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+        finished = datetime(2027, 1, 1, 10, 2, tzinfo=UTC)
+        record_pipeline_run(
+            conn,
+            run_id="run-1",
+            operation="clean",
+            status="completed",
+            started_at=started,
+            finished_at=finished,
+            summary={"raw_count": 50, "kept_count": 48},
+            error=None,
+        )
+        df = get_recent_pipeline_runs(conn, limit=10)
+        assert len(df) == 1
+        assert df.iloc[0]["operation"] == "clean"
+        assert df.iloc[0]["status"] == "completed"
+        assert df.iloc[0]["duration_sec"] == 120.0
+        assert "kept_count" in df.iloc[0]["summary_json"]

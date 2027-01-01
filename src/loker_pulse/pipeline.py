@@ -13,7 +13,7 @@ from typing import Any, Literal
 from loguru import logger
 
 from loker_pulse.config import Settings, get_settings
-from loker_pulse.db import get_connection, init_schema
+from loker_pulse.db import get_connection, init_schema, record_pipeline_run
 from loker_pulse.extraction.extractor import (
     FatalExtractionError,
     MissingAPIKeyError,
@@ -277,6 +277,21 @@ class PipelineManager:
                     logger.exception("Pipeline '{}' raised unexpected error", operation)
                 finally:
                     finished_at = _now_utc()
+                    try:
+                        with get_connection(self.db_path) as hist_conn:
+                            init_schema(hist_conn)
+                            record_pipeline_run(
+                                hist_conn,
+                                run_id=f"{started_at.strftime('%Y%m%dT%H%M%S%f')}-{run_id}",
+                                operation=operation,
+                                status=status,
+                                started_at=started_at,
+                                finished_at=finished_at,
+                                summary=summary,
+                                error=error_msg,
+                            )
+                    except Exception as hist_exc:
+                        logger.warning("Failed to record pipeline run history: {}", hist_exc)
                     with self._lock:
                         self._data_version += 1
                         self._logs.append(_format_log_line(final_message))

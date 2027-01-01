@@ -503,3 +503,25 @@ def test_search_job_listings_searches_all_skill_columns_and_date_salary_filters(
         filters=MarketFilters(posted_after=date(2026, 12, 12)),
     )
     assert len(recent) == 2
+
+
+def test_market_and_skill_trends_aggregate_by_period(populated_analytics_conn) -> None:
+    """Trend queries should group posting volume, salary, and top skills by day or week."""
+    from loker_pulse.analytics.queries import get_market_trends, get_skill_trends
+
+    daily = get_market_trends(populated_analytics_conn, bucket="day")
+    assert daily["job_count"].sum() == 4
+    assert "median_salary_idr" in daily.columns
+    assert "remote_hybrid_pct" in daily.columns
+
+    weekly = get_market_trends(populated_analytics_conn, bucket="week")
+    assert weekly["job_count"].sum() == 4
+
+    skill_trends = get_skill_trends(
+        populated_analytics_conn,
+        skill_column="programming_languages",
+        top_n=3,
+        bucket="day",
+    )
+    assert not skill_trends.empty
+    assert {"period_start", "skill", "job_count"}.issubset(skill_trends.columns)

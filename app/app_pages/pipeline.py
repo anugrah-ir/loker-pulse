@@ -12,6 +12,7 @@ from loker_pulse.config import Settings, get_settings
 from loker_pulse.db import (
     get_connection,
     get_database_stats,
+    get_recent_pipeline_runs,
     init_schema,
     reset_failed_extractions,
 )
@@ -691,3 +692,28 @@ with tab_demo:
                 random_seed=int(demo_seed),
             )
         )
+
+history_exp = st.expander("Recent pipeline runs (persisted history)", on_change="rerun")
+if history_exp.open:
+    with history_exp:
+        with get_connection(db_path, read_only=False) as hist_conn:
+            init_schema(hist_conn)
+            runs_df = get_recent_pipeline_runs(hist_conn, limit=25)
+        if runs_df.empty:
+            st.caption("No persisted pipeline runs yet.")
+        else:
+            st.dataframe(
+                runs_df[
+                    ["operation", "status", "started_at", "duration_sec", "summary_json", "error"]
+                ],
+                hide_index=True,
+                alt="Recent persisted pipeline executions with status, duration, and summary",
+                column_config={
+                    "operation": "Operation",
+                    "status": "Status",
+                    "started_at": "Started (UTC)",
+                    "duration_sec": st.column_config.NumberColumn("Duration (s)", format="%.1f"),
+                    "summary_json": "Summary",
+                    "error": "Error",
+                },
+            )

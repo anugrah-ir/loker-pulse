@@ -56,7 +56,7 @@ def test_dashboard_renders_all_tabs_with_seeded_data(
 
     assert len(at.metric) == 4
     assert at.metric[0].value == "40"
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
     assert len(at.sidebar.multiselect) >= 5
 
     at.session_state["overview_tabs"] = "Resume & ATS explorer"
