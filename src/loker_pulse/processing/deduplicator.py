@@ -34,58 +34,132 @@ _COMPANY_STOP_WORDS = frozenset(
     }
 )
 
+_COUNTRY_PROTECTED_PREFIXES = frozenset(
+    {
+        "bank",
+        "pos",
+        "garuda",
+        "pertamina",
+        "kereta",
+        "pelabuhan",
+        "pln",
+        "asuransi",
+        "semen",
+    }
+)
+
+_GENERIC_TITLES = frozenset(
+    {
+        "software engineer",
+        "software developer",
+        "backend engineer",
+        "backend developer",
+        "back end engineer",
+        "back end developer",
+        "frontend engineer",
+        "frontend developer",
+        "front end engineer",
+        "front end developer",
+        "full stack engineer",
+        "full stack developer",
+        "fullstack engineer",
+        "fullstack developer",
+        "mobile engineer",
+        "mobile developer",
+        "devops engineer",
+        "data engineer",
+        "qa engineer",
+        "developer",
+        "programmer",
+        "web developer",
+    }
+)
+
 _CITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:jakarta|dki\s+jakarta)\b", re.IGNORECASE), "Jakarta"),
     (re.compile(r"\b(?:tangerang|bsd)\b", re.IGNORECASE), "Tangerang"),
     (re.compile(r"\bbekasi\b", re.IGNORECASE), "Bekasi"),
+    (re.compile(r"\bcikarang\b", re.IGNORECASE), "Cikarang"),
+    (re.compile(r"\bkarawang\b", re.IGNORECASE), "Karawang"),
+    (re.compile(r"\bpurwakarta\b", re.IGNORECASE), "Purwakarta"),
     (re.compile(r"\bdepok\b", re.IGNORECASE), "Depok"),
     (re.compile(r"\bbogor\b", re.IGNORECASE), "Bogor"),
-    (re.compile(r"\bbandung\b", re.IGNORECASE), "Bandung"),
+    (re.compile(r"\bbandung|sumedang\b", re.IGNORECASE), "Bandung"),
     (re.compile(r"\bsurabaya\b", re.IGNORECASE), "Surabaya"),
+    (re.compile(r"\bsidoarjo\b", re.IGNORECASE), "Sidoarjo"),
     (re.compile(r"\b(?:yogyakarta|jogja|sleman|bantul)\b", re.IGNORECASE), "Yogyakarta"),
     (re.compile(r"\b(?:bali|denpasar|badung|ubud|canggu|gianyar)\b", re.IGNORECASE), "Bali"),
-    (re.compile(r"\bsemarang\b", re.IGNORECASE), "Semarang"),
+    (re.compile(r"\b(?:semarang|surakarta|solo)\b", re.IGNORECASE), "Semarang"),
     (re.compile(r"\bmedan\b", re.IGNORECASE), "Medan"),
     (re.compile(r"\bbatam\b", re.IGNORECASE), "Batam"),
+    (re.compile(r"\bbintan\b", re.IGNORECASE), "Bintan"),
     (re.compile(r"\bmalang\b", re.IGNORECASE), "Malang"),
     (re.compile(r"\bmakassar\b", re.IGNORECASE), "Makassar"),
+    (re.compile(r"\bbalikpapan\b", re.IGNORECASE), "Balikpapan"),
+    (re.compile(r"\bpalembang\b", re.IGNORECASE), "Palembang"),
+    (re.compile(r"\bpekanbaru\b", re.IGNORECASE), "Pekanbaru"),
     (re.compile(r"\b(?:remote|wfh|work\s+from\s+home)\b", re.IGNORECASE), "Remote"),
 )
 
+_COUNTRY_ONLY_RE = re.compile(
+    r"^\s*(?:(?:jw|west\s+java|central\s+java|east\s+java|jawa\s+\w+|banten|java|"
+    r"sumatra|kalimantan|sulawesi|riau|papua)\s*,\s*)?indonesia\s*$",
+    re.IGNORECASE,
+)
+
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_BREAK_RE = re.compile(r"<(?:/?(?:p|div|li|br|tr|h[1-6]|ul|ol)\b[^>]*)/?>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PUNCT_RE = re.compile(r"[^\w\s]")
-_WS_RE = re.compile(r"\s+")
+_INLINE_WS_RE = re.compile(r"[^\S\n]+")
+_MULTI_NL_RE = re.compile(r"\n{2,}")
 
 
 def normalize_company_name(company: str | None) -> str:
-    """Normalize a company name by lowercasing and removing corporate suffixes/prefixes."""
+    """Normalize a company name while preserving identity words like 'Bank Indonesia'."""
     if not company:
         return ""
     cleaned = _PUNCT_RE.sub(" ", company.lower())
-    tokens = [tok for tok in cleaned.split() if tok not in _COMPANY_STOP_WORDS]
-    if not tokens:
-        fallback = _WS_RE.sub(" ", cleaned).strip()
-        return fallback
-    return " ".join(tokens)
+    raw_tokens = cleaned.split()
+    tokens_no_ind = [tok for tok in raw_tokens if tok not in _COMPANY_STOP_WORDS]
+    if (
+        "indonesia" in raw_tokens
+        and len(tokens_no_ind) == 1
+        and tokens_no_ind[0] in _COUNTRY_PROTECTED_PREFIXES
+    ):
+        # Preserve "indonesia" in national institution names such as "Bank Indonesia".
+        stop_without_country = _COMPANY_STOP_WORDS - {"indonesia"}
+        return " ".join(tok for tok in raw_tokens if tok not in stop_without_country)
+    if not tokens_no_ind:
+        return " ".join(raw_tokens).strip()
+    return " ".join(tokens_no_ind)
 
 
 def normalize_city(location: str | None) -> str:
-    """Map raw location strings to standardized Indonesian city labels."""
+    """Map raw location strings to standardized cities, separating Remote vs Unspecified."""
     if not location or not location.strip():
-        return "Remote/Other"
+        return "Other"
     for pattern, canonical_city in _CITY_PATTERNS:
         if pattern.search(location):
             return canonical_city
-    return "Remote/Other"
+    if _COUNTRY_ONLY_RE.match(location):
+        return "Indonesia (Unspecified)"
+    return "Other"
 
 
 def clean_text(text: str | None) -> str:
-    """Strip HTML artifacts and normalize excessive whitespace."""
+    """Drop script/style blocks and HTML tags while preserving paragraph/bullet breaks."""
     if not text:
         return ""
     unescaped = html.unescape(text)
-    without_tags = _HTML_TAG_RE.sub(" ", unescaped)
-    return _WS_RE.sub(" ", without_tags).strip()
+    without_comments = _HTML_COMMENT_RE.sub(" ", unescaped)
+    without_blocks = _SCRIPT_STYLE_RE.sub(" ", without_comments)
+    with_breaks = _HTML_BREAK_RE.sub("\n", without_blocks)
+    without_tags = _HTML_TAG_RE.sub(" ", with_breaks)
+    lines = [_INLINE_WS_RE.sub(" ", line).strip() for line in without_tags.splitlines()]
+    joined = "\n".join(line for line in lines if line)
+    return _MULTI_NL_RE.sub("\n", joined).strip()
 
 
 def _richness_key(record: Mapping[str, Any]) -> tuple[int, int, int, str]:
@@ -136,8 +210,9 @@ def deduplicate_jobs(
     candidates = [_to_clean_candidate(rec, usd_to_idr) for rec in raw_records]
     candidates.sort(key=_richness_key, reverse=True)
 
-    # Pass 1: exact match on (company_normalized, title_lower, city_normalized)
-    seen_exact: set[tuple[str, ...]] = set()
+    # Pass 1: exact match on (company_normalized, title_lower, city_normalized).
+    # For generic titles like "Software Engineer", require description similarity before merging.
+    seen_exact: dict[tuple[str, ...], list[str]] = defaultdict(list)
     pass1_kept: list[dict[str, Any]] = []
     duplicates_removed = 0
 
@@ -145,15 +220,27 @@ def deduplicate_jobs(
         title_lower = cand["title"].lower()
         company_norm = cand["company_normalized"]
         city_norm = cand["city_normalized"]
+        desc_prefix = cand["description_clean"][:300].lower()
         if company_norm:
             key: tuple[str, ...] = (company_norm, title_lower, city_norm)
         else:
-            key = ("", title_lower, city_norm, cand["description_clean"][:200].lower())
+            key = ("", title_lower, city_norm, desc_prefix[:200])
 
-        if key in seen_exact:
+        existing_prefixes = seen_exact.get(key)
+        is_exact_dup = False
+        if existing_prefixes is not None:
+            if company_norm and title_lower in _GENERIC_TITLES and len(desc_prefix) >= 80:
+                is_exact_dup = any(
+                    len(ep) < 80 or fuzz.token_sort_ratio(desc_prefix, ep) >= 70
+                    for ep in existing_prefixes
+                )
+            else:
+                is_exact_dup = True
+
+        if is_exact_dup:
             duplicates_removed += 1
             continue
-        seen_exact.add(key)
+        seen_exact[key].append(desc_prefix)
         pass1_kept.append(cand)
 
     # Pass 2: fuzzy title (>= 90%) + description prefix (>= 85%) within same company
@@ -231,19 +318,26 @@ def run_clean_pipeline(
     existing_clean_uids = {
         row[0] for row in conn.execute("SELECT job_uid FROM clean_jobs").fetchall()
     }
-    superseded_uids = existing_clean_uids - kept_uids
+    superseded_uids = sorted(existing_clean_uids - kept_uids)
     if superseded_uids:
-        extracted_uids = {
-            row[0] for row in conn.execute("SELECT job_uid FROM extracted_jobs").fetchall()
-        }
-        for uid in superseded_uids:
-            if uid in extracted_uids:
-                conn.execute(
-                    "UPDATE clean_jobs SET is_duplicate = TRUE WHERE job_uid = ?",
-                    [uid],
-                )
-            else:
-                conn.execute("DELETE FROM clean_jobs WHERE job_uid = ?", [uid])
+        placeholders = ", ".join(["?"] * len(superseded_uids))
+        conn.execute(
+            f"""
+            UPDATE clean_jobs
+            SET is_duplicate = TRUE
+            WHERE job_uid IN ({placeholders})
+              AND job_uid IN (SELECT job_uid FROM extracted_jobs)
+            """,
+            superseded_uids,
+        )
+        conn.execute(
+            f"""
+            DELETE FROM clean_jobs
+            WHERE job_uid IN ({placeholders})
+              AND job_uid NOT IN (SELECT job_uid FROM extracted_jobs)
+            """,
+            superseded_uids,
+        )
 
     non_swe_count = sum(1 for rec in kept if not rec.get("is_swe_relevant", True))
     stats = {

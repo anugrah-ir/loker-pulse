@@ -138,3 +138,41 @@ def test_sanity_bounds_filter_outliers() -> None:
         2_000_000,
         300_000_000,
     )
+
+
+def test_structured_shorthand_idr_millions_from_seek() -> None:
+    """SEEK/JobStreet shorthand like IDR 10 - 13 (monthly) should normalize to millions."""
+    from loker_pulse.processing.salary_parser import parse_salary_to_idr_monthly
+
+    assert parse_salary_to_idr_monthly(
+        salary_raw="IDR 10 - 13 (monthly)",
+        min_amount=10.0,
+        max_amount=13.0,
+        currency="IDR",
+        interval="monthly",
+    ) == (10_000_000, 13_000_000)
+
+    # Large non-shorthand numbers like 30000 - 50000 must NOT be scaled to billions
+    assert parse_salary_to_idr_monthly(
+        salary_raw="IDR 30000 - 50000 (monthly)",
+        min_amount=30_000.0,
+        max_amount=50_000.0,
+        currency="IDR",
+        interval="monthly",
+    ) == (None, None)
+
+
+def test_description_prefers_salary_context_over_allowance_amount() -> None:
+    """Description fallback should prefer compensation lines over meal/bonus allowances."""
+    from loker_pulse.processing.salary_parser import parse_salary_to_idr_monthly
+
+    desc = (
+        "Benefits include Rp 3.000.000 meal allowance and transport stipend. "
+        "Monthly salary: Rp 18.000.000 - Rp 24.000.000 depending on experience."
+    )
+    assert parse_salary_to_idr_monthly(description_raw=desc) == (18_000_000, 24_000_000)
+
+    desc_only_allowance = (
+        "We offer a sign-on bonus of Rp 5.000.000 and relocation allowance of Rp 4.000.000."
+    )
+    assert parse_salary_to_idr_monthly(description_raw=desc_only_allowance) == (None, None)

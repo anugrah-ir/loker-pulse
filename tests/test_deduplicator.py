@@ -10,6 +10,7 @@ import pytest
     [
         ("PT Teknologi Nusantara Tbk", "teknologi nusantara"),
         ("PT. Bank Digital Indonesia (Persero) Tbk.", "bank digital"),
+        ("Bank Indonesia", "bank indonesia"),
         ("GoTo Financial Pte. Ltd.", "goto financial"),
         ("Shopee Indonesia", "shopee"),
         ("CV Karya Mandiri", "karya mandiri"),
@@ -34,8 +35,14 @@ def test_normalize_company_name(raw_company: str | None, expected: str) -> None:
         ("Sleman, DI Yogyakarta", "Yogyakarta"),
         ("Denpasar, Bali", "Bali"),
         ("Remote, Indonesia", "Remote"),
-        ("Indonesia", "Remote/Other"),
-        (None, "Remote/Other"),
+        ("Cikarang Pusat, West Java, Indonesia", "Cikarang"),
+        ("Purwakarta, JW, Indonesia", "Purwakarta"),
+        ("Bintan Island, Indonesia", "Bintan"),
+        ("Sidoarjo, East Java, Indonesia", "Sidoarjo"),
+        ("Indonesia", "Indonesia (Unspecified)"),
+        ("JW, Indonesia", "Indonesia (Unspecified)"),
+        ("Bangkok, JW, Indonesia", "Other"),
+        (None, "Other"),
     ],
 )
 def test_normalize_city(raw_location: str | None, expected: str) -> None:
@@ -256,3 +263,59 @@ def test_run_clean_pipeline_flags_non_swe_roles() -> None:
             conn.execute("SELECT job_uid, is_swe_relevant FROM clean_jobs").fetchall()
         )
         assert flags == {"swe-1": True, "non-swe-1": False}
+
+
+def test_clean_text_strips_script_style_and_preserves_bullets() -> None:
+    """clean_text should drop script/style contents and preserve line breaks for lists."""
+    from loker_pulse.processing.deduplicator import clean_text
+
+    raw_html = (
+        "<style>.x { color: red; }</style>"
+        "<script>alert('xss')</script>"
+        "<p>Requirements:</p><ul><li>Go &amp; SQL</li><li>Docker</li></ul>"
+    )
+    cleaned = clean_text(raw_html)
+    assert "alert" not in cleaned
+    assert "color: red" not in cleaned
+    assert "Requirements:" in cleaned
+    assert "Go & SQL" in cleaned
+    assert "Docker" in cleaned
+    assert "\n" in cleaned
+
+
+def test_deduplicate_keeps_distinct_generic_title_roles_at_same_company() -> None:
+    """Two postings sharing a generic title like Software Engineer with different text stay."""
+    from loker_pulse.processing.deduplicator import deduplicate_jobs
+
+    raw_jobs = [
+        {
+            "job_uid": "sw-1",
+            "source": "linkedin",
+            "url": "https://example.com/sw1",
+            "title": "Software Engineer",
+            "company": "PT Nusantara Tech",
+            "location": "Jakarta",
+            "posted_at": date(2026, 12, 10),
+            "description_raw": (
+                "Build distributed Go microservices on Kubernetes with PostgreSQL, Redis, "
+                "and gRPC for our high-throughput payment clearing engine."
+            ),
+        },
+        {
+            "job_uid": "sw-2",
+            "source": "indeed",
+            "url": "https://example.com/sw2",
+            "title": "Software Engineer",
+            "company": "Nusantara Tech",
+            "location": "Jakarta",
+            "posted_at": date(2026, 12, 11),
+            "description_raw": (
+                "Craft accessible design systems and mobile-first dashboards using React, "
+                "TypeScript, Next.js, Tailwind CSS, and Playwright end-to-end testing."
+            ),
+        },
+    ]
+
+    kept, dups = deduplicate_jobs(raw_jobs)
+    assert len(kept) == 2
+    assert dups == 0

@@ -80,6 +80,19 @@ _INTERVAL_HINT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_SALARY_CONTEXT_RE = re.compile(
+    r"\b(?:salary|salaries|gaji|compensation|remuneration|penghasilan|take[\s-]?home|thp|"
+    r"base\s+pay|monthly\s+pay|up\s+to)\b",
+    re.IGNORECASE,
+)
+
+_NON_SALARY_CONTEXT_RE = re.compile(
+    r"\b(?:meal|transport|makan|bensin|bonus|allowance|tunjangan|pulsa|parkir|thr|"
+    r"insurance|bpjs|relocation|sign[\s-]?on|signing|referral|commission|komisi|"
+    r"stipend|housing|akomodasi|deposit|penalty|denda|tuition|scholarship)\b",
+    re.IGNORECASE,
+)
+
 
 def _is_valid_number(value: float | int | None) -> bool:
     return value is not None and not (isinstance(value, float) and math.isnan(value))
@@ -170,13 +183,35 @@ def _compute_from_match(
     return _apply_bounds(min_idr, max_idr)
 
 
-def _parse_text_salary(text: str, usd_to_idr: float) -> tuple[int | None, int | None]:
+def _score_description_context(text: str, start: int, end: int) -> int:
+    """Return 2 for salary context, 1 for neutral, or 0 for allowance/bonus noise."""
+    before = text[max(0, start - 35) : start]
+    after = text[end : min(len(text), end + 30)]
+    local_window = f"{before} {after}"
+    has_salary = bool(_SALARY_CONTEXT_RE.search(before))
+    has_noise = bool(_NON_SALARY_CONTEXT_RE.search(local_window))
+    if has_noise and not has_salary:
+        return 0
+    if has_salary or _SALARY_CONTEXT_RE.search(after):
+        return 2
+    return 1
+
+
+def _parse_text_salary(
+    text: str,
+    usd_to_idr: float,
+    *,
+    prefer_salary_context: bool = False,
+) -> tuple[int | None, int | None]:
     pattern_specs: tuple[tuple[re.Pattern[str], float, bool], ...] = (
         (_IDR_CURRENCY_PATTERN, 1.0, False),
         (_JUTA_RANGE_PATTERN, 1.0, False),
         (_JUTA_SINGLE_PATTERN, 1.0, True),
         (_USD_PATTERN, usd_to_idr, False),
     )
+    best_score = 0
+    best_result: tuple[int | None, int | None] = (None, None)
+
     for pattern, currency_mult, is_single in pattern_specs:
         for match in pattern.finditer(text):
             interval_mult = _extract_interval_after_match(text, match.end())
@@ -190,10 +225,20 @@ def _parse_text_salary(text: str, usd_to_idr: float) -> tuple[int | None, int | 
                 currency_multiplier=currency_mult,
                 interval_multiplier=interval_mult,
             )
-            if result != (None, None):
+            if result == (None, None):
+                continue
+            if not prefer_salary_context:
                 return result
+            score = _score_description_context(text, match.start(), match.end())
+            if score == 0:
+                continue
+            if score > best_score:
+                best_score = score
+                best_result = result
+                if score == 2:
+                    return best_result
 
-    return (None, None)
+    return best_result
 
 
 def parse_salary_to_idr_monthly(
@@ -220,8 +265,16 @@ def parse_salary_to_idr_monthly(
 
         if curr_mult > 0.0:
             interval_mult = _resolve_interval_multiplier(interval)
-            min_idr = float(min_amount) * curr_mult * interval_mult if has_min else None
-            max_idr = float(max_amount) * curr_mult * interval_mult if has_max else None
+            min_val = float(min_amount) if has_min else None
+            max_val = float(max_amount) if has_max else None
+            # Handle SEEK/JobStreet shorthand where monthly IDR is entered in millions (e.g. 10-13)
+            if curr == "IDR" and interval_mult == 1.0:
+                provided = [v for v in (min_val, max_val) if v is not None]
+                if provided and all(1.0 <= v <= 300.0 for v in provided):
+                    min_val = min_val * 1_000_000.0 if min_val is not None else None
+                    max_val = max_val * 1_000_000.0 if max_val is not None else None
+            min_idr = min_val * curr_mult * interval_mult if min_val is not None else None
+            max_idr = max_val * curr_mult * interval_mult if max_val is not None else None
             structured_result = _apply_bounds(min_idr, max_idr)
             if structured_result != (None, None):
                 return structured_result
@@ -232,6 +285,6 @@ def parse_salary_to_idr_monthly(
             return parsed_raw
 
     if isinstance(description_raw, str) and description_raw.strip():
-        return _parse_text_salary(description_raw, usd_to_idr)
+        return _parse_text_salary(description_raw, usd_to_idr, prefer_salary_context=True)
 
     return (None, None)
