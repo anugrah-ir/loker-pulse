@@ -320,6 +320,7 @@ def extract_pending_jobs(
     request_delay_sec: float | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
     stop_event: threading.Event | None = None,
+    include_non_swe: bool = False,
 ) -> dict[str, int]:
     """Extract structured attributes for clean jobs not yet in ``extracted_jobs``."""
     cfg = get_settings() if settings is None else settings
@@ -332,7 +333,8 @@ def extract_pending_jobs(
     else:
         eff_delay = 0.0
 
-    sql = """
+    relevance_clause = "" if include_non_swe else "AND COALESCE(c.is_swe_relevant, TRUE) = TRUE"
+    sql = f"""
         SELECT
             c.job_uid,
             c.title,
@@ -341,6 +343,7 @@ def extract_pending_jobs(
             c.description_clean
         FROM clean_jobs c
         WHERE COALESCE(c.is_duplicate, FALSE) = FALSE
+          {relevance_clause}
           AND c.description_clean IS NOT NULL
           AND TRIM(c.description_clean) != ''
           AND c.job_uid NOT IN (SELECT job_uid FROM extracted_jobs)

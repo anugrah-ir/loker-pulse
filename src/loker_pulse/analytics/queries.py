@@ -59,6 +59,7 @@ class MarketFilters:
     work_modes: Sequence[str] | None = None
     cities: Sequence[str] | None = None
     sources: Sequence[str] | None = None
+    exclude_other_roles: bool = False
 
 
 def _build_where_clause(filters: MarketFilters | None) -> tuple[str, list[Any]]:
@@ -66,6 +67,9 @@ def _build_where_clause(filters: MarketFilters | None) -> tuple[str, list[Any]]:
     params: list[Any] = []
 
     if filters is not None:
+        if filters.exclude_other_roles:
+            clauses.append("COALESCE(c.is_swe_relevant, TRUE) = TRUE")
+            clauses.append("COALESCE(e.role_category, '') != 'Other'")
         filter_specs: tuple[tuple[str, Sequence[str] | None], ...] = (
             ("e.role_category", filters.role_categories),
             ("e.seniority", filters.seniorities),
@@ -83,35 +87,52 @@ def _build_where_clause(filters: MarketFilters | None) -> tuple[str, list[Any]]:
     return " AND ".join(clauses), params
 
 
-def get_filter_options(conn: duckdb.DuckDBPyConnection) -> dict[str, list[str]]:
+def get_filter_options(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    exclude_other_roles: bool = False,
+) -> dict[str, list[str]]:
     """Fetch distinct available filter values from clean and extracted tables."""
+    role_exclude_sql = (
+        " AND COALESCE(c.is_swe_relevant, TRUE) = TRUE AND e.role_category != 'Other'"
+        if exclude_other_roles
+        else ""
+    )
+    clean_exclude_sql = (
+        " AND COALESCE(c.is_swe_relevant, TRUE) = TRUE" if exclude_other_roles else ""
+    )
     queries = {
         "role_category": (
             "SELECT DISTINCT e.role_category FROM extracted_jobs e "
             "JOIN clean_jobs c ON c.job_uid = e.job_uid "
-            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.role_category IS NOT NULL "
+            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.role_category IS NOT NULL"
+            f"{role_exclude_sql} "
             "ORDER BY 1"
         ),
         "seniority": (
             "SELECT DISTINCT e.seniority FROM extracted_jobs e "
             "JOIN clean_jobs c ON c.job_uid = e.job_uid "
-            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.seniority IS NOT NULL "
+            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.seniority IS NOT NULL"
+            f"{role_exclude_sql} "
             "ORDER BY 1"
         ),
         "work_mode": (
             "SELECT DISTINCT e.work_mode FROM extracted_jobs e "
             "JOIN clean_jobs c ON c.job_uid = e.job_uid "
-            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.work_mode IS NOT NULL "
+            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND e.work_mode IS NOT NULL"
+            f"{role_exclude_sql} "
             "ORDER BY 1"
         ),
         "city_normalized": (
             "SELECT DISTINCT c.city_normalized FROM clean_jobs c "
-            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND c.city_normalized IS NOT NULL "
+            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND c.city_normalized IS NOT NULL"
+            f"{clean_exclude_sql} "
             "ORDER BY 1"
         ),
         "source": (
             "SELECT DISTINCT c.source FROM clean_jobs c "
-            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND c.source IS NOT NULL "
+            "WHERE COALESCE(c.is_duplicate, FALSE) = FALSE AND c.source IS NOT NULL"
+            f"{clean_exclude_sql} "
             "ORDER BY 1"
         ),
     }

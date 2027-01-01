@@ -127,9 +127,15 @@ manager = get_pipeline_manager(db_path)
 if manager.is_running():
     _render_running_pipeline_banner()
 
+def _clear_hidden_other_role() -> None:
+    if st.session_state.get("filter_exclude_other", True):
+        current = st.session_state.get("filter_roles")
+        if current and "Other" in current:
+            st.session_state["filter_roles"] = [r for r in current if r != "Other"]
+
+
 with get_connection(db_path, read_only=False) as conn:
     init_schema(conn)
-    options = get_filter_options(conn)
     kpis_all = get_summary_kpis(conn)
 
     if kpis_all["total_jobs"] == 0:
@@ -172,6 +178,17 @@ with get_connection(db_path, read_only=False) as conn:
 
     with st.sidebar:
         st.header("Market filters")
+        exclude_other_roles = st.toggle(
+            "Hide non-SWE ('Other') roles",
+            value=True,
+            help=(
+                "Excludes postings flagged as non-software during cleaning and "
+                "listings extracted under the 'Other' role category."
+            ),
+            on_change=_clear_hidden_other_role,
+            key="filter_exclude_other",
+        )
+        options = get_filter_options(conn, exclude_other_roles=exclude_other_roles)
         selected_roles = st.multiselect(
             "Role category",
             options["role_category"],
@@ -218,6 +235,7 @@ with get_connection(db_path, read_only=False) as conn:
         work_modes=selected_work_modes or None,
         cities=selected_cities or None,
         sources=selected_sources or None,
+        exclude_other_roles=exclude_other_roles,
     )
 
     kpis = get_summary_kpis(conn, filters=filters)

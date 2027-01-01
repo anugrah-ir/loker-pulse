@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS clean_jobs (
     posted_at DATE,
     description_clean VARCHAR,
     is_duplicate BOOLEAN DEFAULT FALSE,
+    is_swe_relevant BOOLEAN DEFAULT TRUE,
     cleaned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -102,6 +103,7 @@ _CLEAN_COLUMNS = (
     "posted_at",
     "description_clean",
     "is_duplicate",
+    "is_swe_relevant",
 )
 
 _EXTRACTED_COLUMNS = (
@@ -166,6 +168,9 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(RAW_JOBS_DDL)
     conn.execute(CLEAN_JOBS_DDL)
     conn.execute(EXTRACTED_JOBS_DDL)
+    conn.execute(
+        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS is_swe_relevant BOOLEAN DEFAULT TRUE"
+    )
 
 
 def init_db(
@@ -197,6 +202,7 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
             "raw_count": 0,
             "clean_count": 0,
             "unique_clean_count": 0,
+            "non_swe_count": 0,
             "extracted_count": 0,
             "pending_extraction_count": 0,
             "last_scraped_at": None,
@@ -207,11 +213,16 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     raw_count, last_scraped_at = conn.execute(
         "SELECT COUNT(*), MAX(scraped_at) FROM raw_jobs"
     ).fetchone()
-    clean_count, unique_clean_count, last_cleaned_at = conn.execute(
+    clean_count, unique_clean_count, non_swe_count, last_cleaned_at = conn.execute(
         """
         SELECT
             COUNT(*),
             COUNT(CASE WHEN COALESCE(is_duplicate, FALSE) = FALSE THEN 1 END),
+            COUNT(CASE
+                WHEN COALESCE(is_duplicate, FALSE) = FALSE
+                 AND COALESCE(is_swe_relevant, TRUE) = FALSE
+                THEN 1
+            END),
             MAX(cleaned_at)
         FROM clean_jobs
         """
@@ -224,6 +235,7 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
         SELECT COUNT(*)
         FROM clean_jobs c
         WHERE COALESCE(c.is_duplicate, FALSE) = FALSE
+          AND COALESCE(c.is_swe_relevant, TRUE) = TRUE
           AND c.description_clean IS NOT NULL
           AND TRIM(c.description_clean) != ''
           AND c.job_uid NOT IN (SELECT job_uid FROM extracted_jobs)
@@ -235,6 +247,7 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
         "raw_count": int(raw_count or 0),
         "clean_count": int(clean_count or 0),
         "unique_clean_count": int(unique_clean_count or 0),
+        "non_swe_count": int(non_swe_count or 0),
         "extracted_count": int(extracted_count or 0),
         "pending_extraction_count": int(pending_extraction_count or 0),
         "last_scraped_at": last_scraped_at,
@@ -332,7 +345,7 @@ def upsert_clean_jobs(
         _CLEAN_COLUMNS,
         "cleaned_at",
         records,
-        defaults={"is_duplicate": False},
+        defaults={"is_duplicate": False, "is_swe_relevant": True},
     )
 
 

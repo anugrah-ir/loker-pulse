@@ -13,6 +13,7 @@ from loguru import logger
 from rapidfuzz import fuzz
 
 from loker_pulse.db import upsert_clean_jobs
+from loker_pulse.processing.relevance import is_swe_relevant
 from loker_pulse.processing.salary_parser import parse_salary_to_idr_monthly
 
 _COMPANY_STOP_WORDS = frozenset(
@@ -107,11 +108,12 @@ def _to_clean_candidate(record: Mapping[str, Any], usd_to_idr: float) -> dict[st
         usd_to_idr=usd_to_idr,
         description_raw=record.get("description_raw"),
     )
+    cleaned_title = clean_text(record.get("title"))
     return {
         "job_uid": record["job_uid"],
         "source": record.get("source"),
         "url": record.get("url"),
-        "title": clean_text(record.get("title")),
+        "title": cleaned_title,
         "company_normalized": normalize_company_name(record.get("company")),
         "city_normalized": normalize_city(record.get("location")),
         "salary_min_idr_mo": salary_min,
@@ -119,6 +121,7 @@ def _to_clean_candidate(record: Mapping[str, Any], usd_to_idr: float) -> dict[st
         "posted_at": record.get("posted_at"),
         "description_clean": clean_text(record.get("description_raw")),
         "is_duplicate": False,
+        "is_swe_relevant": is_swe_relevant(cleaned_title),
     }
 
 
@@ -242,15 +245,17 @@ def run_clean_pipeline(
             else:
                 conn.execute("DELETE FROM clean_jobs WHERE job_uid = ?", [uid])
 
+    non_swe_count = sum(1 for rec in kept if not rec.get("is_swe_relevant", True))
     stats = {
         "raw_count": len(raw_records),
         "kept_count": len(kept),
         "duplicates_removed": duplicates_removed,
     }
     logger.info(
-        "Cleaned raw_jobs: raw={}, kept={}, duplicates_removed={}",
+        "Cleaned raw_jobs: raw={}, kept={}, duplicates_removed={}, non_swe={}",
         stats["raw_count"],
         stats["kept_count"],
         stats["duplicates_removed"],
+        non_swe_count,
     )
     return stats

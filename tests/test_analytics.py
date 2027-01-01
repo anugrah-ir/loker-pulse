@@ -344,3 +344,95 @@ def test_summary_kpis_returns_none_remote_pct_when_no_work_mode_disclosed() -> N
         assert kpis["extracted_jobs"] == 0
         assert kpis["work_mode_known_jobs"] == 0
         assert kpis["remote_hybrid_pct"] is None
+
+
+def test_exclude_other_roles_filters_non_swe_and_other_category() -> None:
+    """exclude_other_roles should hide role_category='Other' and is_swe_relevant=False rows."""
+    from loker_pulse.analytics.queries import (
+        MarketFilters,
+        get_filter_options,
+        get_summary_kpis,
+    )
+    from loker_pulse.db import (
+        get_connection,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+    )
+
+    clean_rows = [
+        {
+            "job_uid": "r1",
+            "source": "indeed",
+            "url": "https://example.com/r1",
+            "title": "Backend Engineer",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": 20_000_000,
+            "salary_max_idr_mo": 30_000_000,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go role.",
+            "is_duplicate": False,
+            "is_swe_relevant": True,
+        },
+        {
+            "job_uid": "r2",
+            "source": "indeed",
+            "url": "https://example.com/r2",
+            "title": "Sales Executive",
+            "company_normalized": "beta",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": 6_000_000,
+            "salary_max_idr_mo": 8_000_000,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Sales role extracted as Other.",
+            "is_duplicate": False,
+            "is_swe_relevant": True,
+        },
+        {
+            "job_uid": "r3",
+            "source": "indeed",
+            "url": "https://example.com/r3",
+            "title": "Piping Engineer",
+            "company_normalized": "gamma",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": 8_000_000,
+            "salary_max_idr_mo": 10_000_000,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Unextracted non-SWE role.",
+            "is_duplicate": False,
+            "is_swe_relevant": False,
+        },
+    ]
+    extracted_rows = [
+        {
+            "job_uid": "r1",
+            "role_category": "Backend",
+            "seniority": "Senior",
+            "work_mode": "Remote",
+            "english_proficiency": "Plus",
+        },
+        {
+            "job_uid": "r2",
+            "role_category": "Other",
+            "seniority": "Mid",
+            "work_mode": "Onsite",
+            "english_proficiency": "Plus",
+        },
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, clean_rows)
+        upsert_extracted_jobs(conn, extracted_rows)
+
+        all_kpis = get_summary_kpis(conn, filters=MarketFilters(exclude_other_roles=False))
+        assert all_kpis["total_jobs"] == 3
+
+        swe_kpis = get_summary_kpis(conn, filters=MarketFilters(exclude_other_roles=True))
+        assert swe_kpis["total_jobs"] == 1
+        assert swe_kpis["median_salary_idr"] == 25_000_000
+
+        swe_opts = get_filter_options(conn, exclude_other_roles=True)
+        assert "Other" not in swe_opts["role_category"]
+        assert "Backend" in swe_opts["role_category"]

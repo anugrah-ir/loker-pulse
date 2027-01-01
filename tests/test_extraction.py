@@ -484,3 +484,71 @@ def test_extract_pending_jobs_supports_progress_and_flushes_on_cancel() -> None:
     assert events[-1][0] == 1
     assert all(total == 3 for _, total, _ in events)
 
+
+def test_extract_pending_jobs_skips_non_swe_by_default() -> None:
+    """Non-SWE rows flagged during clean should be skipped unless include_non_swe=True."""
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.extraction.extractor import extract_pending_jobs
+    from loker_pulse.extraction.schemas import JobExtraction
+
+    class RecordingExtractor:
+        model_name = "gemini-3.5-flash-lite"
+
+        def __init__(self) -> None:
+            self.titles: list[str] = []
+
+        def extract(self, *, title: str, **kwargs: object) -> JobExtraction:
+            self.titles.append(title)
+            return JobExtraction(
+                role_category="Backend",
+                seniority="Mid",
+                min_years_exp=2,
+                work_mode="Hybrid",
+                english_proficiency="Plus",
+            )
+
+    rows = [
+        {
+            "job_uid": "swe-only",
+            "source": "indeed",
+            "url": "https://example.com/swe",
+            "title": "Backend Engineer",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go and PostgreSQL.",
+            "is_duplicate": False,
+            "is_swe_relevant": True,
+        },
+        {
+            "job_uid": "non-swe",
+            "source": "indeed",
+            "url": "https://example.com/mech",
+            "title": "Mechanical Design Engineer",
+            "company_normalized": "mesin",
+            "city_normalized": "Jakarta",
+            "posted_at": date(2026, 12, 12),
+            "description_clean": "AutoCAD piping.",
+            "is_duplicate": False,
+            "is_swe_relevant": False,
+        },
+    ]
+
+    rec = RecordingExtractor()
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, rows)
+        summary = extract_pending_jobs(conn, limit=10, extractor_client=rec)
+        assert summary == {"pending": 1, "extracted": 1, "failed": 0}
+        assert rec.titles == ["Backend Engineer"]
+
+        rec.titles.clear()
+        summary_all = extract_pending_jobs(
+            conn,
+            limit=10,
+            extractor_client=rec,
+            include_non_swe=True,
+        )
+        assert summary_all == {"pending": 1, "extracted": 1, "failed": 0}
+        assert rec.titles == ["Mechanical Design Engineer"]
+

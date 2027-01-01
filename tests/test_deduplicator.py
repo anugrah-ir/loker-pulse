@@ -212,3 +212,47 @@ def test_run_clean_pipeline_writes_clean_jobs_to_duckdb() -> None:
         assert rows[0][0] == "a1"
         assert rows[0][1] == 12_000_000
         assert rows[0][2] == "Go & PostgreSQL backend developer."
+
+
+def test_run_clean_pipeline_flags_non_swe_roles() -> None:
+    """Cleaning should preserve non-SWE listings while flagging is_swe_relevant=False."""
+    from loker_pulse.db import get_connection, init_db, upsert_raw_jobs
+    from loker_pulse.processing.deduplicator import run_clean_pipeline
+
+    raw_rows = [
+        {
+            "job_uid": "swe-1",
+            "source": "indeed",
+            "source_job_id": "swe-1",
+            "search_term": "Software Engineer",
+            "url": "https://example.com/swe-1",
+            "title": "Backend Engineer",
+            "company": "PT Digital Nusantara",
+            "location": "Jakarta",
+            "posted_at": date(2026, 12, 10),
+            "description_raw": "Go and PostgreSQL backend services.",
+        },
+        {
+            "job_uid": "non-swe-1",
+            "source": "indeed",
+            "source_job_id": "non-swe-1",
+            "search_term": "Software Engineer",
+            "url": "https://example.com/non-swe-1",
+            "title": "Mechanical Design Engineer",
+            "company": "PT Mesin Jaya",
+            "location": "Cikarang",
+            "posted_at": date(2026, 12, 10),
+            "description_raw": "CAD and piping layouts.",
+        },
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_raw_jobs(conn, raw_rows)
+        stats = run_clean_pipeline(conn)
+        assert stats["kept_count"] == 2
+
+        flags = dict(
+            conn.execute("SELECT job_uid, is_swe_relevant FROM clean_jobs").fetchall()
+        )
+        assert flags == {"swe-1": True, "non-swe-1": False}

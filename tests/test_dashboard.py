@@ -107,6 +107,71 @@ def test_dashboard_shows_partial_extraction_banner(
     reset_pipeline_managers()
 
 
+def test_dashboard_hide_other_roles_toggle_filters_non_swe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Sidebar toggle should exclude 'Other' / non-SWE jobs by default and include when off."""
+    from datetime import date
+
+    from loker_pulse.db import (
+        get_connection,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+    )
+    from loker_pulse.pipeline import reset_pipeline_managers
+    from loker_pulse.seed import seed_demo_data
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "toggle_other.duckdb"
+    with get_connection(db_file) as conn:
+        init_db(conn)
+        seed_demo_data(conn, count=10, random_seed=5)
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "other-1",
+                    "source": "indeed",
+                    "url": "https://example.com/o1",
+                    "title": "Mechanical Design Engineer",
+                    "company_normalized": "mesin",
+                    "city_normalized": "Jakarta",
+                    "salary_min_idr_mo": None,
+                    "salary_max_idr_mo": None,
+                    "posted_at": date(2026, 12, 18),
+                    "description_clean": "CAD drawings.",
+                    "is_duplicate": False,
+                    "is_swe_relevant": False,
+                }
+            ],
+        )
+        upsert_extracted_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "other-1",
+                    "role_category": "Other",
+                    "seniority": "Mid",
+                    "work_mode": "Onsite",
+                    "english_proficiency": "Not Mentioned",
+                }
+            ],
+        )
+
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    assert not at.exception
+    assert at.metric[0].value == "10"
+
+    at.sidebar.toggle(key="filter_exclude_other").set_value(False).run()
+    assert not at.exception
+    assert at.metric[0].value == "11"
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
