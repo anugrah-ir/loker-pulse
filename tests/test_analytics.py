@@ -210,3 +210,137 @@ def test_salary_benchmarks_and_search(populated_analytics_conn) -> None:
 
     with pytest.raises(ValueError):
         get_top_skills(populated_analytics_conn, "invalid_col; DROP TABLE raw_jobs")
+
+
+def test_summary_kpis_ignore_unextracted_and_unspecified_work_mode() -> None:
+    """remote_hybrid_pct should divide only by postings with a known work mode."""
+    from loker_pulse.analytics.queries import get_summary_kpis
+    from loker_pulse.db import (
+        get_connection,
+        init_db,
+        upsert_clean_jobs,
+        upsert_extracted_jobs,
+    )
+
+    clean_rows = [
+        {
+            "job_uid": "k1",
+            "source": "linkedin",
+            "url": "https://example.com/k1",
+            "title": "Backend Engineer",
+            "company_normalized": "acme",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 10),
+            "description_clean": "Go backend role.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "k2",
+            "source": "indeed",
+            "url": "https://example.com/k2",
+            "title": "Frontend Engineer",
+            "company_normalized": "beta",
+            "city_normalized": "Jakarta",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 11),
+            "description_clean": "React frontend role.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "k3",
+            "source": "seek",
+            "url": "https://example.com/k3",
+            "title": "DevOps Engineer",
+            "company_normalized": "gamma",
+            "city_normalized": "Bandung",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 12),
+            "description_clean": "Kubernetes role with no work mode.",
+            "is_duplicate": False,
+        },
+        {
+            "job_uid": "k4",
+            "source": "linkedin",
+            "url": "https://example.com/k4",
+            "title": "Unextracted Engineer",
+            "company_normalized": "delta",
+            "city_normalized": "Surabaya",
+            "salary_min_idr_mo": None,
+            "salary_max_idr_mo": None,
+            "posted_at": date(2026, 12, 13),
+            "description_clean": "Not yet extracted.",
+            "is_duplicate": False,
+        },
+    ]
+    extracted_rows = [
+        {
+            "job_uid": "k1",
+            "role_category": "Backend",
+            "seniority": "Mid",
+            "work_mode": "Remote",
+            "english_proficiency": "Plus",
+        },
+        {
+            "job_uid": "k2",
+            "role_category": "Frontend",
+            "seniority": "Mid",
+            "work_mode": "Onsite",
+            "english_proficiency": "Plus",
+        },
+        {
+            "job_uid": "k3",
+            "role_category": "DevOps/Cloud",
+            "seniority": "Senior",
+            "work_mode": "Unspecified",
+            "english_proficiency": "Not Mentioned",
+        },
+    ]
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(conn, clean_rows)
+        upsert_extracted_jobs(conn, extracted_rows)
+
+        kpis = get_summary_kpis(conn)
+        assert kpis["total_jobs"] == 4
+        assert kpis["extracted_jobs"] == 3
+        assert kpis["work_mode_known_jobs"] == 2
+        # 1 Remote out of 2 postings with known work mode (k1 Remote, k2 Onsite) = 50.0%
+        assert kpis["remote_hybrid_pct"] == pytest.approx(50.0)
+
+
+def test_summary_kpis_returns_none_remote_pct_when_no_work_mode_disclosed() -> None:
+    """When no postings disclose work mode, remote_hybrid_pct should be None."""
+    from loker_pulse.analytics.queries import get_summary_kpis
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "u1",
+                    "source": "linkedin",
+                    "url": "https://example.com/u1",
+                    "title": "Software Engineer",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "salary_min_idr_mo": None,
+                    "salary_max_idr_mo": None,
+                    "posted_at": date(2026, 12, 10),
+                    "description_clean": "Unextracted job.",
+                    "is_duplicate": False,
+                }
+            ],
+        )
+
+        kpis = get_summary_kpis(conn)
+        assert kpis["total_jobs"] == 1
+        assert kpis["extracted_jobs"] == 0
+        assert kpis["work_mode_known_jobs"] == 0
+        assert kpis["remote_hybrid_pct"] is None

@@ -130,6 +130,7 @@ def get_summary_kpis(
     sql = f"""
         SELECT
             COUNT(*) AS total_jobs,
+            COUNT(e.job_uid) AS extracted_jobs,
             COUNT(CASE
                 WHEN c.salary_min_idr_mo IS NOT NULL OR c.salary_max_idr_mo IS NOT NULL
                 THEN 1
@@ -140,19 +141,30 @@ def get_summary_kpis(
                     THEN {_SALARY_MIDPOINT_EXPR}
                 END
             ) AS median_salary_idr,
+            COUNT(CASE
+                WHEN e.work_mode IN ('Onsite', 'Hybrid', 'Remote')
+                THEN 1
+            END) AS work_mode_known_jobs,
             100.0 * COUNT(CASE WHEN e.work_mode IN ('Remote', 'Hybrid') THEN 1 END)
-                / NULLIF(COUNT(*), 0) AS remote_hybrid_pct
+                / NULLIF(COUNT(CASE
+                    WHEN e.work_mode IN ('Onsite', 'Hybrid', 'Remote')
+                    THEN 1
+                END), 0) AS remote_hybrid_pct
         FROM clean_jobs c
         LEFT JOIN extracted_jobs e ON c.job_uid = e.job_uid
         WHERE {where_sql}
     """
     row = conn.execute(sql, params).fetchone()
     total_jobs = int(row[0] or 0)
-    jobs_with_salary = int(row[1] or 0)
-    median_salary = int(round(row[2])) if row[2] is not None else None
-    remote_hybrid_pct = float(row[3]) if row[3] is not None else 0.0
+    extracted_jobs = int(row[1] or 0)
+    jobs_with_salary = int(row[2] or 0)
+    median_salary = int(round(row[3])) if row[3] is not None else None
+    work_mode_known_jobs = int(row[4] or 0)
+    remote_hybrid_pct = float(row[5]) if row[5] is not None else None
     return {
         "total_jobs": total_jobs,
+        "extracted_jobs": extracted_jobs,
+        "work_mode_known_jobs": work_mode_known_jobs,
         "jobs_with_salary": jobs_with_salary,
         "median_salary_idr": median_salary,
         "remote_hybrid_pct": remote_hybrid_pct,

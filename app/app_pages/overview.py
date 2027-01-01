@@ -229,6 +229,16 @@ with get_connection(db_path, read_only=False) as conn:
         )
         st.stop()
 
+    if kpis["extracted_jobs"] < kpis["total_jobs"]:
+        unextracted = kpis["total_jobs"] - kpis["extracted_jobs"]
+        st.info(
+            f"**{kpis['extracted_jobs']:,} of {kpis['total_jobs']:,}** matching clean listings "
+            f"have extracted skill attributes ({unextracted:,} unextracted). Skill charts and "
+            "work-mode shares reflect extracted postings only.",
+            title="Partial extraction coverage",
+            icon=":material/info:",
+        )
+
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "Market overview",
@@ -241,22 +251,45 @@ with get_connection(db_path, read_only=False) as conn:
 
     with tab1:
         col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Total unique jobs", f"{kpis['total_jobs']:,}", border=True, height="stretch")
+        col1.metric(
+            "Total unique jobs",
+            f"{kpis['total_jobs']:,}",
+            help=(
+                f"{kpis['extracted_jobs']:,} of {kpis['total_jobs']:,} matching postings "
+                "have LLM-extracted skills and attributes."
+            ),
+            border=True,
+            height="stretch",
+        )
         col2.metric(
             "Jobs with salary",
             f"{kpis['jobs_with_salary']:,}",
+            help=(
+                f"{kpis['jobs_with_salary']:,} of {kpis['total_jobs']:,} matching postings "
+                "disclose a normalized monthly IDR salary."
+            ),
             border=True,
             height="stretch",
         )
         col3.metric(
             "Median salary (IDR/mo)",
             _format_idr(kpis["median_salary_idr"]),
+            help="Median midpoint across postings with disclosed monthly IDR salary ranges.",
             border=True,
             height="stretch",
         )
+        remote_pct_label = (
+            f"{kpis['remote_hybrid_pct']:.1f}%"
+            if kpis["remote_hybrid_pct"] is not None
+            else "N/A"
+        )
         col4.metric(
             "Remote / hybrid share",
-            f"{kpis['remote_hybrid_pct']:.1f}%",
+            remote_pct_label,
+            help=(
+                f"Based on {kpis['work_mode_known_jobs']:,} of {kpis['total_jobs']:,} "
+                "matching postings that disclose Onsite, Hybrid, or Remote work mode."
+            ),
             border=True,
             height="stretch",
         )

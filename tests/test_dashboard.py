@@ -64,6 +64,49 @@ def test_dashboard_renders_all_tabs_with_seeded_data(
     reset_pipeline_managers()
 
 
+def test_dashboard_shows_partial_extraction_banner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Overview page should inform users when some unique clean jobs await extraction."""
+    from datetime import date
+
+    from loker_pulse.db import get_connection, init_db, upsert_clean_jobs
+    from loker_pulse.pipeline import reset_pipeline_managers
+    from loker_pulse.seed import seed_demo_data
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "partial_extract.duckdb"
+    with get_connection(db_file) as conn:
+        init_db(conn)
+        seed_demo_data(conn, count=10, random_seed=3)
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "unextracted-1",
+                    "source": "indeed",
+                    "url": "https://example.com/u1",
+                    "title": "Backend Engineer",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "salary_min_idr_mo": None,
+                    "salary_max_idr_mo": None,
+                    "posted_at": date(2026, 12, 18),
+                    "description_clean": "Go and PostgreSQL.",
+                    "is_duplicate": False,
+                }
+            ],
+        )
+
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    assert not at.exception
+    assert any("10 of 11" in info.value for info in at.info)
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
