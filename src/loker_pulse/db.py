@@ -69,7 +69,20 @@ CREATE TABLE IF NOT EXISTS extracted_jobs (
     english_proficiency VARCHAR,
     degree_required BOOLEAN,
     llm_model VARCHAR,
+    prompt_version VARCHAR,
+    content_hash VARCHAR,
     extracted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+EXTRACTION_STATE_DDL = """
+CREATE TABLE IF NOT EXISTS extraction_state (
+    job_uid VARCHAR PRIMARY KEY,
+    status VARCHAR NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error VARCHAR,
+    prompt_version VARCHAR,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
 
@@ -123,6 +136,8 @@ _EXTRACTED_COLUMNS = (
     "english_proficiency",
     "degree_required",
     "llm_model",
+    "prompt_version",
+    "content_hash",
 )
 
 
@@ -168,9 +183,12 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(RAW_JOBS_DDL)
     conn.execute(CLEAN_JOBS_DDL)
     conn.execute(EXTRACTED_JOBS_DDL)
+    conn.execute(EXTRACTION_STATE_DDL)
     conn.execute(
         "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS is_swe_relevant BOOLEAN DEFAULT TRUE"
     )
+    conn.execute("ALTER TABLE extracted_jobs ADD COLUMN IF NOT EXISTS prompt_version VARCHAR")
+    conn.execute("ALTER TABLE extracted_jobs ADD COLUMN IF NOT EXISTS content_hash VARCHAR")
 
 
 def init_db(
@@ -205,6 +223,8 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
             "non_swe_count": 0,
             "extracted_count": 0,
             "pending_extraction_count": 0,
+            "failed_extraction_count": 0,
+            "dead_letter_count": 0,
             "last_scraped_at": None,
             "last_cleaned_at": None,
             "last_extracted_at": None,
@@ -230,8 +250,26 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     extracted_count, last_extracted_at = conn.execute(
         "SELECT COUNT(*), MAX(extracted_at) FROM extracted_jobs"
     ).fetchone()
+    has_state_table = "extraction_state" in tables
+    if has_state_table:
+        failed_extraction_count, dead_letter_count = conn.execute(
+            """
+            SELECT
+                COUNT(CASE WHEN status = 'failed' THEN 1 END),
+                COUNT(CASE WHEN status = 'dead_letter' THEN 1 END)
+            FROM extraction_state
+            """
+        ).fetchone()
+        dead_letter_clause = (
+            "AND c.job_uid NOT IN ("
+            "SELECT job_uid FROM extraction_state WHERE status = 'dead_letter')"
+        )
+    else:
+        failed_extraction_count, dead_letter_count = 0, 0
+        dead_letter_clause = ""
+
     pending_extraction_count = conn.execute(
-        """
+        f"""
         SELECT COUNT(*)
         FROM clean_jobs c
         WHERE COALESCE(c.is_duplicate, FALSE) = FALSE
@@ -239,6 +277,7 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
           AND c.description_clean IS NOT NULL
           AND TRIM(c.description_clean) != ''
           AND c.job_uid NOT IN (SELECT job_uid FROM extracted_jobs)
+          {dead_letter_clause}
         """
     ).fetchone()[0]
 
@@ -250,6 +289,8 @@ def get_database_stats(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
         "non_swe_count": int(non_swe_count or 0),
         "extracted_count": int(extracted_count or 0),
         "pending_extraction_count": int(pending_extraction_count or 0),
+        "failed_extraction_count": int(failed_extraction_count or 0),
+        "dead_letter_count": int(dead_letter_count or 0),
         "last_scraped_at": last_scraped_at,
         "last_cleaned_at": last_cleaned_at,
         "last_extracted_at": last_extracted_at,
@@ -284,7 +325,7 @@ def upsert_raw_jobs(
     conn: duckdb.DuckDBPyConnection,
     records: Sequence[Mapping[str, Any]],
 ) -> tuple[int, int]:
-    """Insert raw job rows idempotently, skipping existing job_uids.
+    """Insert raw job rows idempotently, backfilling blank fields on existing job_uids.
 
     Returns a tuple of ``(inserted_count, skipped_count)``.
     """
@@ -292,11 +333,38 @@ def upsert_raw_jobs(
         return (0, 0)
 
     before_count = conn.execute("SELECT COUNT(*) FROM raw_jobs").fetchone()[0]
-    sql = _build_upsert_sql(
-        "raw_jobs",
-        _RAW_COLUMNS,
-        conflict_action="ON CONFLICT (job_uid) DO NOTHING",
-    )
+    conflict_action = """
+        ON CONFLICT (job_uid) DO UPDATE SET
+            company = COALESCE(NULLIF(TRIM(raw_jobs.company), ''), EXCLUDED.company),
+            location = COALESCE(NULLIF(TRIM(raw_jobs.location), ''), EXCLUDED.location),
+            salary_raw = COALESCE(NULLIF(TRIM(raw_jobs.salary_raw), ''), EXCLUDED.salary_raw),
+            min_amount = COALESCE(raw_jobs.min_amount, EXCLUDED.min_amount),
+            max_amount = COALESCE(raw_jobs.max_amount, EXCLUDED.max_amount),
+            currency = COALESCE(NULLIF(TRIM(raw_jobs.currency), ''), EXCLUDED.currency),
+            interval = COALESCE(NULLIF(TRIM(raw_jobs.interval), ''), EXCLUDED.interval),
+            posted_at = COALESCE(raw_jobs.posted_at, EXCLUDED.posted_at),
+            description_raw = COALESCE(
+                NULLIF(TRIM(raw_jobs.description_raw), ''),
+                EXCLUDED.description_raw
+            )
+        WHERE
+            (NULLIF(TRIM(raw_jobs.description_raw), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.description_raw), '') IS NOT NULL)
+            OR (NULLIF(TRIM(raw_jobs.salary_raw), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.salary_raw), '') IS NOT NULL)
+            OR (raw_jobs.min_amount IS NULL AND EXCLUDED.min_amount IS NOT NULL)
+            OR (raw_jobs.max_amount IS NULL AND EXCLUDED.max_amount IS NOT NULL)
+            OR (NULLIF(TRIM(raw_jobs.currency), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.currency), '') IS NOT NULL)
+            OR (NULLIF(TRIM(raw_jobs.interval), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.interval), '') IS NOT NULL)
+            OR (raw_jobs.posted_at IS NULL AND EXCLUDED.posted_at IS NOT NULL)
+            OR (NULLIF(TRIM(raw_jobs.company), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.company), '') IS NOT NULL)
+            OR (NULLIF(TRIM(raw_jobs.location), '') IS NULL
+                AND NULLIF(TRIM(EXCLUDED.location), '') IS NOT NULL)
+    """
+    sql = _build_upsert_sql("raw_jobs", _RAW_COLUMNS, conflict_action=conflict_action)
     rows = _extract_rows(records, _RAW_COLUMNS)
     conn.executemany(sql, rows)
     after_count = conn.execute("SELECT COUNT(*) FROM raw_jobs").fetchone()[0]
@@ -374,3 +442,71 @@ def upsert_extracted_jobs(
         records,
         defaults=defaults,
     )
+
+
+def record_extraction_failure(
+    conn: duckdb.DuckDBPyConnection,
+    job_uid: str,
+    error_message: str,
+    *,
+    max_attempts: int = 3,
+    prompt_version: str | None = None,
+) -> tuple[str, int]:
+    """Increment failure attempts for a job_uid and transition to dead_letter past max_attempts."""
+    existing = conn.execute(
+        "SELECT attempts FROM extraction_state WHERE job_uid = ?",
+        [job_uid],
+    ).fetchone()
+    attempts = int(existing[0]) + 1 if existing else 1
+    status = "dead_letter" if attempts >= max(1, max_attempts) else "failed"
+    truncated_error = error_message.strip()[:1000]
+    conn.execute(
+        """
+        INSERT INTO extraction_state (
+            job_uid, status, attempts, last_error, prompt_version, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, now()::TIMESTAMP)
+        ON CONFLICT (job_uid) DO UPDATE SET
+            status = EXCLUDED.status,
+            attempts = EXCLUDED.attempts,
+            last_error = EXCLUDED.last_error,
+            prompt_version = EXCLUDED.prompt_version,
+            updated_at = now()::TIMESTAMP
+        """,
+        [job_uid, status, attempts, truncated_error, prompt_version],
+    )
+    return (status, attempts)
+
+
+def clear_extraction_state(
+    conn: duckdb.DuckDBPyConnection,
+    job_uids: Sequence[str],
+) -> None:
+    """Remove extraction failure records for successfully extracted job_uids."""
+    if not job_uids:
+        return
+    placeholders = ", ".join(["?"] * len(job_uids))
+    conn.execute(
+        f"DELETE FROM extraction_state WHERE job_uid IN ({placeholders})",
+        list(job_uids),
+    )
+
+
+def reset_failed_extractions(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    include_dead_letter: bool = True,
+) -> int:
+    """Clear failed (and optionally dead-letter) extraction state rows so they can be retried."""
+    statuses = ("failed", "dead_letter") if include_dead_letter else ("failed",)
+    placeholders = ", ".join(["?"] * len(statuses))
+    count = conn.execute(
+        f"SELECT COUNT(*) FROM extraction_state WHERE status IN ({placeholders})",
+        list(statuses),
+    ).fetchone()[0]
+    if count:
+        conn.execute(
+            f"DELETE FROM extraction_state WHERE status IN ({placeholders})",
+            list(statuses),
+        )
+    return int(count or 0)

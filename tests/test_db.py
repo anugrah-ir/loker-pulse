@@ -285,3 +285,165 @@ def test_get_database_stats_handles_uninitialized_and_populated_db() -> None:
         assert stats["last_scraped_at"] is not None
         assert stats["last_cleaned_at"] is not None
         assert stats["last_extracted_at"] is not None
+
+
+def test_upsert_raw_jobs_backfills_missing_description_and_salary() -> None:
+    """Re-ingesting an existing job_uid should backfill blank description/salary fields only."""
+    from loker_pulse.db import get_connection, init_db, upsert_raw_jobs
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        first = {
+            "job_uid": "li-empty",
+            "source": "linkedin",
+            "source_job_id": "100",
+            "search_term": "Backend Developer",
+            "url": "https://linkedin.com/jobs/100",
+            "title": "Backend Engineer",
+            "company": "PT Nusantara",
+            "location": "Jakarta",
+            "salary_raw": None,
+            "min_amount": None,
+            "max_amount": None,
+            "currency": None,
+            "interval": None,
+            "posted_at": None,
+            "description_raw": "",
+        }
+        inserted1, skipped1 = upsert_raw_jobs(conn, [first])
+        assert (inserted1, skipped1) == (1, 0)
+
+        enriched = dict(
+            first,
+            description_raw="Build Go and PostgreSQL APIs.",
+            salary_raw="Rp 20.000.000 - Rp 30.000.000",
+            min_amount=20_000_000.0,
+            max_amount=30_000_000.0,
+            currency="IDR",
+            interval="monthly",
+            posted_at=date(2026, 12, 20),
+        )
+        inserted2, skipped2 = upsert_raw_jobs(conn, [enriched])
+        assert (inserted2, skipped2) == (0, 1)
+
+        row = conn.execute(
+            "SELECT description_raw, salary_raw, min_amount, max_amount, currency, "
+            "interval, posted_at FROM raw_jobs WHERE job_uid = 'li-empty'"
+        ).fetchone()
+        assert row == (
+            "Build Go and PostgreSQL APIs.",
+            "Rp 20.000.000 - Rp 30.000.000",
+            20_000_000.0,
+            30_000_000.0,
+            "IDR",
+            "monthly",
+            date(2026, 12, 20),
+        )
+
+        # Existing non-empty description must not be overwritten by shorter/different text.
+        different = dict(first, description_raw="Should not overwrite existing text.")
+        upsert_raw_jobs(conn, [different])
+        desc_after = conn.execute(
+            "SELECT description_raw FROM raw_jobs WHERE job_uid = 'li-empty'"
+        ).fetchone()[0]
+        assert desc_after == "Build Go and PostgreSQL APIs."
+
+
+def test_extraction_state_tracks_failures_dead_letter_and_reset() -> None:
+    """extraction_state should track retries, mark dead-letter, and support reset."""
+    from loker_pulse.db import (
+        clear_extraction_state,
+        get_connection,
+        get_database_stats,
+        init_db,
+        record_extraction_failure,
+        reset_failed_extractions,
+        upsert_clean_jobs,
+    )
+
+    with get_connection(":memory:") as conn:
+        init_db(conn)
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "f1",
+                    "source": "indeed",
+                    "title": "Backend Engineer",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "description_clean": "Go role",
+                    "is_duplicate": False,
+                    "is_swe_relevant": True,
+                }
+            ],
+        )
+
+        status1, attempts1 = record_extraction_failure(
+            conn, "f1", "ValidationError: bad JSON", max_attempts=2, prompt_version="v1"
+        )
+        assert (status1, attempts1) == ("failed", 1)
+        stats1 = get_database_stats(conn)
+        assert stats1["failed_extraction_count"] == 1
+        assert stats1["dead_letter_count"] == 0
+        assert stats1["pending_extraction_count"] == 1
+
+        status2, attempts2 = record_extraction_failure(
+            conn, "f1", "Safety block", max_attempts=2, prompt_version="v1"
+        )
+        assert (status2, attempts2) == ("dead_letter", 2)
+        stats2 = get_database_stats(conn)
+        assert stats2["failed_extraction_count"] == 0
+        assert stats2["dead_letter_count"] == 1
+        assert stats2["pending_extraction_count"] == 0
+
+        reset_count = reset_failed_extractions(conn, include_dead_letter=True)
+        assert reset_count == 1
+        stats3 = get_database_stats(conn)
+        assert stats3["failed_extraction_count"] == 0
+        assert stats3["dead_letter_count"] == 0
+        assert stats3["pending_extraction_count"] == 1
+
+        record_extraction_failure(conn, "f1", "boom", max_attempts=2, prompt_version="v1")
+        clear_extraction_state(conn, ["f1"])
+        assert get_database_stats(conn)["failed_extraction_count"] == 0
+
+
+def test_init_schema_migrates_legacy_tables() -> None:
+    """init_schema should add new columns to pre-existing clean_jobs and extracted_jobs tables."""
+    from loker_pulse.db import get_connection, init_schema
+
+    with get_connection(":memory:") as conn:
+        conn.execute(
+            """
+            CREATE TABLE clean_jobs (
+                job_uid VARCHAR PRIMARY KEY,
+                source VARCHAR,
+                title VARCHAR,
+                is_duplicate BOOLEAN DEFAULT FALSE
+            );
+            CREATE TABLE extracted_jobs (
+                job_uid VARCHAR PRIMARY KEY,
+                role_category VARCHAR
+            );
+            """
+        )
+        init_schema(conn)
+
+        clean_cols = {
+            row[0]
+            for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'clean_jobs'"
+            ).fetchall()
+        }
+        ext_cols = {
+            row[0]
+            for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'extracted_jobs'"
+            ).fetchall()
+        }
+        assert "is_swe_relevant" in clean_cols
+        assert "prompt_version" in ext_cols
+        assert "content_hash" in ext_cols
