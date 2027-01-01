@@ -39,6 +39,18 @@ import pytest
         ("problem-solving", "Problem Solving"),
         ("team player", "Teamwork"),
         ("collaboration", "Teamwork"),
+        ("ms-sql server", "SQL Server"),
+        ("amazon redshift", "Redshift"),
+        ("microsoft dataverse", "Dataverse"),
+        ("elk", "Elasticsearch"),
+        ("gitlab", "GitLab"),
+        ("s3", "AWS S3"),
+        ("dbt", "dbt"),
+        ("k6", "k6"),
+        ("deck.gl", "deck.gl"),
+        ("jwt", "JWT"),
+        ("oauth", "OAuth"),
+        ("ios", "iOS"),
     ],
 )
 def test_canonicalize_skill_aliases(raw_skill: str, expected: str) -> None:
@@ -81,3 +93,43 @@ def test_canonicalize_extraction_fields_normalizes_all_list_columns() -> None:
     assert normalized["ai_dev_tools"] == ["GitHub Copilot", "Cursor"]
     assert normalized["soft_skills"] == ["Communication", "Teamwork", "Problem Solving"]
     assert normalized["ats_keywords"] == ["Go", "Kubernetes", "PostgreSQL"]
+
+
+def test_canonicalize_splits_compound_tokens_and_avoids_mangling_short_names() -> None:
+    """Compound tokens like C/C++ should split and lowercase brands/acronyms stay intact."""
+    from loker_pulse.processing.canonicalizer import canonicalize_skill_list
+
+    result = canonicalize_skill_list(["C/C++", "HTML/CSS", "JavaScript/TypeScript", "k6", "dbt"])
+    assert result == [
+        "C",
+        "C++",
+        "HTML",
+        "CSS",
+        "JavaScript",
+        "TypeScript",
+        "k6",
+        "dbt",
+    ]
+
+
+def test_canonicalize_extraction_fields_enforces_cross_column_ownership() -> None:
+    """Node.js/.NET move to frameworks, Jira/Confluence leave cloud, SQL leaves databases."""
+    from loker_pulse.processing.canonicalizer import canonicalize_extraction_fields
+
+    payload = {
+        "programming_languages": ["TypeScript", "Node.js", ".NET"],
+        "frameworks_libraries": ["React", "node"],
+        "databases": ["PostgreSQL", "SQL"],
+        "cloud_devops_tools": ["AWS", "Jira", "Confluence", "ELK"],
+        "architecture_concepts": [],
+        "ai_dev_tools": [],
+        "soft_skills": [],
+        "ats_keywords": ["Node.js", ".NET", "Jira"],
+    }
+
+    normalized = canonicalize_extraction_fields(payload)
+    assert normalized["programming_languages"] == ["TypeScript"]
+    assert normalized["frameworks_libraries"] == ["React", "Node.js", ".NET"]
+    assert normalized["databases"] == ["PostgreSQL"]
+    assert normalized["cloud_devops_tools"] == ["AWS", "Elasticsearch"]
+    assert normalized["ats_keywords"] == ["Node.js", ".NET", "Jira"]

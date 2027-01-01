@@ -25,15 +25,19 @@ SKILL_ALIASES: dict[str, str] = {
     "c sharp": "C#",
     "c++": "C++",
     "cpp": "C++",
+    "c": "C",
     "java": "Java",
     "kotlin": "Kotlin",
     "swift": "Swift",
+    "ios": "iOS",
     "dart": "Dart",
     "php": "PHP",
     "ruby": "Ruby",
     "rust": "Rust",
     "scala": "Scala",
     "sql": "SQL",
+    "pl/sql": "PL/SQL",
+    "t-sql": "T-SQL",
     "bash": "Bash",
     "shell": "Bash",
     "html": "HTML",
@@ -99,6 +103,9 @@ SKILL_ALIASES: dict[str, str] = {
     "pytorch": "PyTorch",
     "tensorflow": "TensorFlow",
     "langchain": "LangChain",
+    "deck.gl": "deck.gl",
+    "rxjs": "RxJS",
+    "unity": "Unity",
     # Databases
     "postgres": "PostgreSQL",
     "postgresql": "PostgreSQL",
@@ -108,17 +115,27 @@ SKILL_ALIASES: dict[str, str] = {
     "mongo": "MongoDB",
     "mongodb": "MongoDB",
     "mssql": "SQL Server",
+    "ms-sql server": "SQL Server",
+    "ms sql server": "SQL Server",
+    "ms sql": "SQL Server",
     "sql server": "SQL Server",
     "microsoft sql server": "SQL Server",
     "redis": "Redis",
     "elastic": "Elasticsearch",
     "elasticsearch": "Elasticsearch",
     "elastic search": "Elasticsearch",
+    "elk": "Elasticsearch",
+    "elk stack": "Elasticsearch",
     "sqlite": "SQLite",
     "dynamodb": "DynamoDB",
     "aws dynamodb": "DynamoDB",
     "bigquery": "BigQuery",
     "google bigquery": "BigQuery",
+    "redshift": "Redshift",
+    "amazon redshift": "Redshift",
+    "aws redshift": "Redshift",
+    "dataverse": "Dataverse",
+    "microsoft dataverse": "Dataverse",
     "clickhouse": "ClickHouse",
     "duckdb": "DuckDB",
     "cassandra": "Cassandra",
@@ -132,6 +149,10 @@ SKILL_ALIASES: dict[str, str] = {
     "kubernetes": "Kubernetes",
     "aws": "AWS",
     "amazon web services": "AWS",
+    "s3": "AWS S3",
+    "aws s3": "AWS S3",
+    "rds": "AWS RDS",
+    "aws rds": "AWS RDS",
     "gcp": "GCP",
     "google cloud": "GCP",
     "google cloud platform": "GCP",
@@ -141,9 +162,19 @@ SKILL_ALIASES: dict[str, str] = {
     "ci/cd": "CI/CD",
     "cicd": "CI/CD",
     "ci cd": "CI/CD",
+    "github": "GitHub",
     "github actions": "GitHub Actions",
+    "gitlab": "GitLab",
     "gitlab ci": "GitLab CI",
     "gitlab ci/cd": "GitLab CI",
+    "dbt": "dbt",
+    "k6": "k6",
+    "npm": "npm",
+    "pnpm": "pnpm",
+    "jwt": "JWT",
+    "oauth": "OAuth",
+    "nosql": "NoSQL",
+    "rdbms": "RDBMS",
     "jenkins": "Jenkins",
     "terraform": "Terraform",
     "ansible": "Ansible",
@@ -223,6 +254,18 @@ EXTRACTION_LIST_FIELDS: tuple[str, ...] = (
     "ats_keywords",
 )
 
+_COMPOUND_SPLITS: dict[str, tuple[str, ...]] = {
+    "c/c++": ("C", "C++"),
+    "html/css": ("HTML", "CSS"),
+    "javascript/typescript": ("JavaScript", "TypeScript"),
+    "js/ts": ("JavaScript", "TypeScript"),
+    "java/kotlin": ("Java", "Kotlin"),
+}
+
+_LANGUAGE_TO_FRAMEWORK: frozenset[str] = frozenset({"node.js", ".net"})
+_NON_DATABASE_TOKENS: frozenset[str] = frozenset({"sql"})
+_NON_CLOUD_TOOLS: frozenset[str] = frozenset({"jira", "confluence"})
+
 
 def canonicalize_skill(raw_skill: str) -> str:
     """Normalize a single skill or soft-skill string to its canonical display name."""
@@ -232,31 +275,63 @@ def canonicalize_skill(raw_skill: str) -> str:
     lowered = cleaned.lower()
     if lowered in SKILL_ALIASES:
         return SKILL_ALIASES[lowered]
-    if cleaned.islower():
+    # Preserve lowercase identifiers containing digits or punctuation (e.g., k6, deck.gl)
+    if cleaned.islower() and cleaned.replace(" ", "").isalpha() and len(cleaned) >= 4:
         return cleaned.title()
     return cleaned
+
+
+def _expand_skill_tokens(raw_skill: str) -> list[str]:
+    cleaned = _WS_RE.sub(" ", raw_skill).strip()
+    if not cleaned:
+        return []
+    split_items = _COMPOUND_SPLITS.get(cleaned.lower())
+    if split_items is not None:
+        return list(split_items)
+    return [cleaned]
 
 
 def canonicalize_skill_list(skills: Sequence[str]) -> list[str]:
     """Canonicalize and deduplicate a list of skills while preserving order."""
     seen: set[str] = set()
     result: list[str] = []
-    for item in skills:
-        canonical = canonicalize_skill(item)
-        if not canonical:
-            continue
-        dedupe_key = canonical.lower()
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-        result.append(canonical)
+    for raw_item in skills:
+        for item in _expand_skill_tokens(raw_item):
+            canonical = canonicalize_skill(item)
+            if not canonical:
+                continue
+            dedupe_key = canonical.lower()
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            result.append(canonical)
     return result
 
 
 def canonicalize_extraction_fields(data: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a shallow copy of extracted job fields with all skill lists canonicalized."""
+    """Canonicalize all skill lists and enforce cross-column category ownership."""
     updated = dict(data)
     for field in EXTRACTION_LIST_FIELDS:
         values = updated.get(field) or []
         updated[field] = canonicalize_skill_list(values)
+
+    langs: list[str] = []
+    moved_frameworks: list[str] = []
+    for skill in updated["programming_languages"]:
+        if skill.lower() in _LANGUAGE_TO_FRAMEWORK:
+            moved_frameworks.append(skill)
+        else:
+            langs.append(skill)
+    updated["programming_languages"] = langs
+    if moved_frameworks:
+        updated["frameworks_libraries"] = canonicalize_skill_list(
+            [*updated["frameworks_libraries"], *moved_frameworks]
+        )
+
+    updated["databases"] = [
+        skill for skill in updated["databases"] if skill.lower() not in _NON_DATABASE_TOKENS
+    ]
+    updated["cloud_devops_tools"] = [
+        skill for skill in updated["cloud_devops_tools"] if skill.lower() not in _NON_CLOUD_TOOLS
+    ]
     return updated
