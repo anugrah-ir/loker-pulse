@@ -172,6 +172,62 @@ def test_dashboard_hide_other_roles_toggle_filters_non_swe(
     reset_pipeline_managers()
 
 
+def test_pipeline_page_shows_dead_letter_reset_button(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pipeline page should surface dead-letter count and allow resetting failed rows."""
+    from datetime import date
+
+    from loker_pulse.db import (
+        get_connection,
+        get_database_stats,
+        init_db,
+        record_extraction_failure,
+        upsert_clean_jobs,
+    )
+    from loker_pulse.pipeline import reset_pipeline_managers
+
+    reset_pipeline_managers()
+    db_file = tmp_path / "dead_letter_ui.duckdb"
+    with get_connection(db_file) as conn:
+        init_db(conn)
+        upsert_clean_jobs(
+            conn,
+            [
+                {
+                    "job_uid": "dl-1",
+                    "source": "indeed",
+                    "url": "https://example.com/dl1",
+                    "title": "Backend Engineer",
+                    "company_normalized": "acme",
+                    "city_normalized": "Jakarta",
+                    "posted_at": date(2026, 12, 18),
+                    "description_clean": "Go role.",
+                    "is_duplicate": False,
+                    "is_swe_relevant": True,
+                }
+            ],
+        )
+        record_extraction_failure(conn, "dl-1", "Bad JSON", max_attempts=1, prompt_version="v1")
+
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    at = AppTest.from_file(str(DASHBOARD_PATH), default_timeout=20)
+    at.run()
+    at.switch_page("app_pages/pipeline.py").run(timeout=20)
+    assert not at.exception
+    assert at.metric[3].value == "0"
+    assert any("dead-letter" in cap.value.lower() for cap in at.caption)
+
+    at.button(key="pipeline_reset_failed_btn").click().run(timeout=20)
+    assert not at.exception
+    assert at.metric[3].value == "1"
+
+    with get_connection(db_file, read_only=True) as conn:
+        assert get_database_stats(conn)["dead_letter_count"] == 0
+    reset_pipeline_managers()
+
+
 def test_pipeline_page_renders_and_triggers_seed_and_clean(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

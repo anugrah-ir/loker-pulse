@@ -200,3 +200,35 @@ def test_get_pipeline_manager_registry_reuses_instance_per_db(tmp_path: Path) ->
     assert m1 is m2
     assert m1 is not m3
     reset_pipeline_managers()
+
+
+def test_pipeline_manager_extract_forwards_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """start_extract should forward max_workers, retry_failed, and include_non_swe."""
+    from loker_pulse.config import Settings
+    from loker_pulse.pipeline import PipelineManager
+
+    captured: dict[str, object] = {}
+
+    def fake_extract(conn, **kwargs):
+        captured.update(kwargs)
+        return {"pending": 0, "extracted": 0, "failed": 0}
+
+    monkeypatch.setattr("loker_pulse.pipeline.extract_pending_jobs", fake_extract)
+    db_file = tmp_path / "extract_opts.duckdb"
+    manager = PipelineManager(db_file)
+    manager.start_extract(
+        limit=10,
+        batch_size=5,
+        max_workers=3,
+        retry_failed=True,
+        include_non_swe=True,
+        settings=Settings(_env_file=None, db_path=db_file),
+    )
+    snap = manager.wait(timeout=10.0)
+    assert snap.status == "completed"
+    assert captured["max_workers"] == 3
+    assert captured["retry_failed"] is True
+    assert captured["include_non_swe"] is True

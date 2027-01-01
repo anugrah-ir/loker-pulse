@@ -8,7 +8,12 @@ from typing import Literal
 import streamlit as st
 
 from loker_pulse.config import Settings, get_settings
-from loker_pulse.db import get_connection, get_database_stats, init_schema
+from loker_pulse.db import (
+    get_connection,
+    get_database_stats,
+    init_schema,
+    reset_failed_extractions,
+)
 from loker_pulse.ingestion.queries import DEFAULT_QUERIES, DEFAULT_SITES
 from loker_pulse.pipeline import (
     PipelineBusyError,
@@ -282,8 +287,23 @@ st.caption(
     f"Last scraped: {_format_timestamp(stats['last_scraped_at'])} · "
     f"Last cleaned: {_format_timestamp(stats['last_cleaned_at'])} · "
     f"Last extracted: {_format_timestamp(stats['last_extracted_at'])} · "
+    f"Non-SWE filtered: {stats['non_swe_count']:,} · "
+    f"Failed: {stats['failed_extraction_count']:,} · "
+    f"Dead-letter: {stats['dead_letter_count']:,} · "
     f"Database: `{db_path}`"
 )
+
+if stats["failed_extraction_count"] > 0 or stats["dead_letter_count"] > 0:
+    if st.button(
+        "Reset failed & dead-letter extractions",
+        icon=":material/restart_alt:",
+        key="pipeline_reset_failed_btn",
+        disabled=is_running,
+    ):
+        with get_connection(db_path, read_only=False) as reset_conn:
+            init_schema(reset_conn)
+            reset_failed_extractions(reset_conn, include_dead_letter=True)
+        st.rerun()
 
 if is_running:
     _render_live_status_fragment()
@@ -358,6 +378,22 @@ with tab_all:
             key="all_batch_size",
             disabled=is_running,
         )
+        all_opt1, all_opt2 = st.columns(2)
+        all_max_workers = all_opt1.number_input(
+            "Extraction concurrency",
+            min_value=1,
+            max_value=16,
+            value=int(settings.llm_max_concurrency),
+            key="all_max_workers",
+            disabled=is_running,
+        )
+        all_include_non_swe = all_opt2.checkbox(
+            "Include non-SWE roles",
+            value=False,
+            help="Also send postings flagged as non-SWE during cleaning to the LLM.",
+            key="all_include_non_swe",
+            disabled=is_running,
+        )
         all_runtime_settings = _render_llm_override_inputs(
             settings,
             key_prefix="all_llm",
@@ -391,6 +427,8 @@ with tab_all:
                     hours_old=int(all_hours_old),
                     limit=int(all_limit),
                     batch_size=int(all_batch_size),
+                    max_workers=int(all_max_workers),
+                    include_non_swe=bool(all_include_non_swe),
                     settings=all_runtime_settings,
                 )
             )
@@ -490,7 +528,7 @@ with tab_extract:
         "from cleaned listings not yet extracted."
     )
     with st.form("form_extract"):
-        ecol1, ecol2 = st.columns(2)
+        ecol1, ecol2, ecol3 = st.columns(3)
         extract_limit = ecol1.number_input(
             "Max jobs to extract",
             min_value=1,
@@ -505,6 +543,29 @@ with tab_extract:
             max_value=50,
             value=10,
             key="extract_batch_size",
+            disabled=is_running,
+        )
+        extract_max_workers = ecol3.number_input(
+            "Concurrency",
+            min_value=1,
+            max_value=16,
+            value=int(settings.llm_max_concurrency),
+            key="extract_max_workers",
+            disabled=is_running,
+        )
+        chk_col1, chk_col2 = st.columns(2)
+        extract_retry_failed = chk_col1.checkbox(
+            "Retry failed & dead-letter jobs",
+            value=False,
+            help="Clears previous failure counters before running extraction.",
+            key="extract_retry_failed",
+            disabled=is_running,
+        )
+        extract_include_non_swe = chk_col2.checkbox(
+            "Include non-SWE roles",
+            value=False,
+            help="Also send postings flagged as non-SWE during cleaning to the LLM.",
+            key="extract_include_non_swe",
             disabled=is_running,
         )
         extract_runtime_settings = _render_llm_override_inputs(
@@ -529,6 +590,9 @@ with tab_extract:
             lambda: manager.start_extract(
                 limit=int(extract_limit),
                 batch_size=int(extract_batch_size),
+                max_workers=int(extract_max_workers),
+                retry_failed=bool(extract_retry_failed),
+                include_non_swe=bool(extract_include_non_swe),
                 settings=extract_runtime_settings,
             )
         )

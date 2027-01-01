@@ -126,3 +126,29 @@ def test_cli_scrape_and_run_all_with_mocked_dependencies(
     )
     assert res_all.exit_code == 0, res_all.output
     assert called == ["scrape", "clean", "extract"]
+
+
+def test_cli_extract_forwards_concurrency_and_retry_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """extract CLI should forward --max-workers, --retry-failed, and --include-non-swe."""
+    from loker_pulse.cli import app
+
+    db_file = tmp_path / "extract_flags.duckdb"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    captured: dict[str, object] = {}
+
+    def fake_extract(conn, **kwargs):
+        captured.update(kwargs)
+        return {"pending": 0, "extracted": 0, "failed": 0}
+
+    monkeypatch.setattr("loker_pulse.cli.extract_pending_jobs", fake_extract)
+    res = runner.invoke(
+        app,
+        ["extract", "--max-workers", "3", "--retry-failed", "--include-non-swe"],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["max_workers"] == 3
+    assert captured["retry_failed"] is True
+    assert captured["include_non_swe"] is True

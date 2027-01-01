@@ -361,6 +361,9 @@ class PipelineManager:
         *,
         limit: int = 100,
         batch_size: int = 10,
+        max_workers: int = 1,
+        retry_failed: bool = False,
+        include_non_swe: bool = False,
         settings: Settings | None = None,
     ) -> PipelineSnapshot:
         """Start LLM structured extraction for pending clean jobs in the background."""
@@ -378,6 +381,9 @@ class PipelineManager:
                     limit=limit,
                     batch_size=batch_size,
                     settings=cfg,
+                    max_workers=max_workers,
+                    retry_failed=retry_failed,
+                    include_non_swe=include_non_swe,
                     progress_callback=lambda done, total, msg: report(
                         _stage_progress(done, total, 0.0, 1.0),
                         msg,
@@ -387,7 +393,8 @@ class PipelineManager:
 
         return self._start_task(
             "extract",
-            f"Preparing extraction (limit={limit}, batch_size={batch_size})...",
+            f"Preparing extraction (limit={limit}, batch_size={batch_size}, "
+            f"workers={max_workers})...",
             _run,
         )
 
@@ -400,6 +407,9 @@ class PipelineManager:
         hours_old: int = 168,
         limit: int = 100,
         batch_size: int = 10,
+        max_workers: int = 1,
+        retry_failed: bool = False,
+        include_non_swe: bool = False,
         settings: Settings | None = None,
     ) -> PipelineSnapshot:
         """Run the full ETL pipeline (scrape -> clean -> extract) in the background."""
@@ -448,6 +458,9 @@ class PipelineManager:
                     limit=limit,
                     batch_size=batch_size,
                     settings=cfg,
+                    max_workers=max_workers,
+                    retry_failed=retry_failed,
+                    include_non_swe=include_non_swe,
                     progress_callback=lambda done, total, msg: report(
                         _stage_progress(done, total, 0.55, 1.0),
                         msg,

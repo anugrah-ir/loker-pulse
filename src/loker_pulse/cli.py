@@ -136,6 +136,24 @@ def extract_cmd(
         int,
         typer.Option("--batch-size", min=1, help="Number of jobs per DuckDB upsert batch."),
     ] = 10,
+    max_workers: Annotated[
+        int,
+        typer.Option("--max-workers", min=1, max=16, help="Concurrent LLM extraction workers."),
+    ] = 1,
+    retry_failed: Annotated[
+        bool,
+        typer.Option(
+            "--retry-failed",
+            help="Reset failed and dead-letter extraction rows so they are retried.",
+        ),
+    ] = False,
+    include_non_swe: Annotated[
+        bool,
+        typer.Option(
+            "--include-non-swe",
+            help="Include listings flagged as non-SWE during cleaning.",
+        ),
+    ] = False,
     db_path: Annotated[
         Path | None,
         typer.Option("--db-path", help="Override DuckDB database path."),
@@ -152,6 +170,9 @@ def extract_cmd(
                 limit=limit,
                 batch_size=batch_size,
                 settings=settings,
+                max_workers=max_workers,
+                retry_failed=retry_failed,
+                include_non_swe=include_non_swe,
             )
         except (MissingAPIKeyError, FatalExtractionError) as exc:
             logger.error("{}", exc)
@@ -191,6 +212,24 @@ def run_all_cmd(
         int,
         typer.Option("--batch-size", min=1, help="Number of jobs per DuckDB upsert batch."),
     ] = 10,
+    max_workers: Annotated[
+        int,
+        typer.Option("--max-workers", min=1, max=16, help="Concurrent LLM extraction workers."),
+    ] = 1,
+    retry_failed: Annotated[
+        bool,
+        typer.Option(
+            "--retry-failed",
+            help="Reset failed and dead-letter extraction rows so they are retried.",
+        ),
+    ] = False,
+    include_non_swe: Annotated[
+        bool,
+        typer.Option(
+            "--include-non-swe",
+            help="Include listings flagged as non-SWE during cleaning.",
+        ),
+    ] = False,
     db_path: Annotated[
         Path | None,
         typer.Option("--db-path", help="Override DuckDB database path."),
@@ -215,6 +254,9 @@ def run_all_cmd(
                 limit=limit,
                 batch_size=batch_size,
                 settings=settings,
+                max_workers=max_workers,
+                retry_failed=retry_failed,
+                include_non_swe=include_non_swe,
             )
         except (MissingAPIKeyError, FatalExtractionError) as exc:
             logger.error("{}", exc)
